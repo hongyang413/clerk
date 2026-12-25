@@ -322,5 +322,22 @@ struct IntegrationsPostProcessorTests {
         #expect(artifact.rawTranscript == segments)
         #expect(artifact.actionItems.isEmpty)
         #expect(artifact.decisions.isEmpty)
+        #expect(artifact.hasAISummary == false)
+
+        // Legacy JSON without `hasAISummary` falls back based on the local-only summary prefix
+        let legacyJSON = """
+        {
+          "recordingID": "rec-legacy",
+          "title": "旧版记录",
+          "category": "personalNote",
+          "recordedAt": 0,
+          "duration": 10,
+          "summary": "仅本地转写模式（未调用远端 AI）。内容节选：测试",
+          "cleanedTranscript": [],
+          "rawTranscript": []
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(MeetingArtifact.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.hasAISummary == false)
     }
 }

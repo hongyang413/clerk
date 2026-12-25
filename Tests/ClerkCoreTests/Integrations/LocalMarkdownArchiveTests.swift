@@ -154,4 +154,48 @@ struct IntegrationsLocalMarkdownArchiveTests {
         let dialogueMD = archive.renderDialogueMarkdown(artifact: artifact)
         #expect(dialogueMD.contains("- **声纹归并与纠错说明**：\n  - 声纹归并：合并 S0/S1。\n  - 术语全局纠偏：星云网管->星云网关(2次)。"))
     }
+
+    @Test func archivesDialogueOnlyAndRemovesStaleSummaryWhenHasAISummaryIsFalse() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-md-local-only-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let archive = LocalMarkdownArchive(baseDirectory: tempRoot, timeZone: utc)
+        let recordedAt = Date(timeIntervalSince1970: 1_765_880_000) // 2025-12-16
+
+        let workspace = LocalMarkdownArchive.workspaceDirectoryURL(
+            baseDirectory: tempRoot,
+            archiveTitle: "本地录音(2025-12-16)",
+            recordedAt: recordedAt,
+            timeZone: utc
+        )
+        let staleSummaryURL = LocalMarkdownArchive.summaryFileURL(in: workspace, archiveTitle: "本地录音(2025-12-16)")
+        let expectedDialogueURL = LocalMarkdownArchive.dialogueFileURL(in: workspace, archiveTitle: "本地录音(2025-12-16)")
+
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        try Data("stale summary".utf8).write(to: staleSummaryURL)
+
+        let artifact = MeetingArtifact(
+            recordingID: "rec-local-1",
+            title: "本地录音",
+            sourceTitle: "本地录音",
+            category: .personalNote,
+            recordedAt: recordedAt,
+            duration: 30,
+            summary: "仅本地转写模式（未调用远端 AI）。内容节选：你好",
+            cleanedTranscript: [SpeakerSegment(start: 0, end: 5, speaker: "S0", text: "你好")],
+            rawTranscript: [SpeakerSegment(start: 0, end: 5, speaker: "S0", text: "你好")],
+            hasAISummary: false
+        )
+
+        let record = try await archive.archive(artifact: artifact)
+        #expect(record.location == expectedDialogueURL.path)
+        #expect(record.externalID == expectedDialogueURL.path)
+        #expect(LocalMarkdownArchive.isDialogueFilePath(record.location) == true)
+        #expect(LocalMarkdownArchive.dialogueFileURL(forSummaryPath: record.location).path == expectedDialogueURL.path)
+        #expect(LocalMarkdownArchive.workspaceDirectoryURL(forSummaryPath: record.location)?.path == workspace.path)
+        #expect(FileManager.default.fileExists(atPath: expectedDialogueURL.path))
+        #expect(!FileManager.default.fileExists(atPath: staleSummaryURL.path))
+    }
 }

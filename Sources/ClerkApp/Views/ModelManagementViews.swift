@@ -5,6 +5,7 @@ import SwiftUI
 
 struct ModelMirrorPickerView: View {
     @Bindable var viewModel: AppViewModel
+    @FocusState private var isCustomMirrorFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -15,14 +16,20 @@ struct ModelMirrorPickerView: View {
                 Text("自定义镜像").tag(ModelMirrorPreset.custom)
             }
             .onChange(of: viewModel.config.modelMirror) { _, _ in
-                viewModel.scheduleAutoSave(immediate: true)
+                viewModel.autoSaveNow()
             }
 
             if viewModel.config.modelMirror == .custom {
                 TextField("自定义镜像 Base URL（如 https://www.modelscope.cn 或 https://hf-mirror.com）", text: $viewModel.config.customModelMirrorURL)
                     .textFieldStyle(.roundedBorder)
-                    .onChange(of: viewModel.config.customModelMirrorURL) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: false)
+                    .focused($isCustomMirrorFocused)
+                    .onSubmit {
+                        viewModel.autoSaveNow()
+                    }
+                    .onChange(of: isCustomMirrorFocused) { oldValue, newValue in
+                        if oldValue && !newValue {
+                            viewModel.autoSaveNow()
+                        }
                     }
             }
 
@@ -74,7 +81,7 @@ struct DetectedLocalCachesBannerView: View {
                         Text("一键导入缓存")
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkPrimary)
                 .controlSize(.small)
                 .disabled(viewModel.isImportingDetectedModels || viewModel.isDownloadingModels)
             }
@@ -253,6 +260,7 @@ struct ModelRowView: View {
             Button("取消") {
                 viewModel.cancelDownload(modelID: spec.id)
             }
+            .buttonStyle(.clerkSecondary)
             .controlSize(.small)
         }
     }
@@ -286,9 +294,10 @@ struct ModelRowView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
+                        .clerkSubtleHoverIcon()
                 }
                 .menuStyle(.borderlessButton)
-                .frame(width: 20)
+                .frame(width: 24)
                 .help("修复或替换本地模型")
             }
 
@@ -298,20 +307,21 @@ struct ModelRowView: View {
                     Button("一键导入") {
                         Task { await viewModel.importDetectedLocalCache(for: spec) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.clerkPrimary)
                     .controlSize(.small)
                     .disabled(viewModel.isImportingDetectedModels)
 
                     Button("下载") {
                         Task { await viewModel.downloadModel(spec) }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.clerkSecondary)
                     .controlSize(.small)
                     .disabled(viewModel.isImportingDetectedModels)
 
                     Button("手动选择…") {
                         chooseAndImportModel()
                     }
+                    .buttonStyle(.clerkSecondary)
                     .controlSize(.small)
                     .disabled(viewModel.isImportingDetectedModels)
                 }
@@ -320,12 +330,13 @@ struct ModelRowView: View {
                     Button("下载") {
                         Task { await viewModel.downloadModel(spec) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.clerkPrimary)
                     .controlSize(.small)
 
                     Button("离线导入…") {
                         chooseAndImportModel()
                     }
+                    .buttonStyle(.clerkSecondary)
                     .controlSize(.small)
                 }
             }

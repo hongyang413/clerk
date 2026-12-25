@@ -44,7 +44,8 @@ public struct PassthroughPostProcessor: PostProcessor, Sendable {
             decisions: [],
             keyTopics: [],
             cleanedTranscript: transcript.segments,
-            rawTranscript: transcript.segments
+            rawTranscript: transcript.segments,
+            hasAISummary: false
         )
     }
 }

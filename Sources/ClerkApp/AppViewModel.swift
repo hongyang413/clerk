@@ -56,7 +56,7 @@ public enum MainSection: String, CaseIterable, Identifiable, Hashable, Sendable 
         switch self {
         case .recordings: return "我的录音"
         case .general: return "通用"
-        case .modelsAudio: return "本地语音模型"
+        case .modelsAudio: return "本地模型"
         case .remoteAI: return "AI 总结"
         case .push: return "推送配置"
         }
@@ -177,12 +177,26 @@ private final class DynamicPostProcessor: PostProcessor, Sendable {
         context: RecordingContext
     ) async throws -> MeetingArtifact {
         let config = await configProvider()
-        if config.localOnlyMode {
+        let activeProfile = config.ai.profile(for: config.ai.provider)
+        if config.localOnlyMode || !activeProfile.isConnectionVerified {
             return try await PassthroughPostProcessor().process(transcript: transcript, context: context)
         }
 
-        let apiKey = (try? await secretStore.get(SecretKeys.aiAPIKey))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !apiKey.isEmpty, let baseURL = URL(string: config.ai.baseURL) else {
+        let perProviderKey = (try? await secretStore.get(SecretKeys.aiAPIKey(for: config.ai.provider)))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let apiKey: String
+        if !perProviderKey.isEmpty {
+            apiKey = perProviderKey
+        } else {
+            apiKey = (try? await secretStore.get(SecretKeys.aiAPIKey))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        let trimmedModel = config.ai.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = config.ai.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty,
+              !trimmedModel.isEmpty,
+              let baseURL = URL(string: trimmedURL),
+              let scheme = baseURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              baseURL.host != nil else {
             return try await PassthroughPostProcessor().process(transcript: transcript, context: context)
         }
 
@@ -225,13 +239,45 @@ public final class AppViewModel {
 
     public var config: ClerkConfig = ClerkConfig()
     public var aiAPIKey: String = ""
+    private var aiAPIKeysByProvider: [AIProviderPreset: String] = [:]
     public var feishuAppSecret: String = ""
     public var feishuWebhookSecret: String = ""
+
+    private struct SettingsSnapshot: Equatable {
+        var config: ClerkConfig
+        var aiAPIKey: String
+        var aiAPIKeysByProvider: [AIProviderPreset: String]
+        var feishuAppSecret: String
+        var feishuWebhookSecret: String
+    }
 
     public var selectedSection: MainSection = .recordings
     public var hasFinishedInitialBootstrap: Bool = false
     public var hasCompletedOnboardingWizard: Bool = false
     public var saveStatus: SaveStatus = .idle
+
+    private var savedSettingsSnapshot: SettingsSnapshot?
+
+    private var effectiveAIAPIKeysByProvider: [AIProviderPreset: String] {
+        var keys = aiAPIKeysByProvider
+        keys[config.ai.provider] = aiAPIKey
+        return keys
+    }
+
+    private var currentSettingsSnapshot: SettingsSnapshot {
+        SettingsSnapshot(
+            config: config,
+            aiAPIKey: aiAPIKey,
+            aiAPIKeysByProvider: effectiveAIAPIKeysByProvider,
+            feishuAppSecret: feishuAppSecret,
+            feishuWebhookSecret: feishuWebhookSecret
+        )
+    }
+
+    public var hasUnsavedSettingsChanges: Bool {
+        guard hasFinishedInitialBootstrap, let savedSettingsSnapshot else { return false }
+        return currentSettingsSnapshot != savedSettingsSnapshot
+    }
 
     public var hasFullDiskAccess: Bool = false
     public var isWatching: Bool = false
@@ -248,6 +294,7 @@ public final class AppViewModel {
     public var allRecordings: [RecordingRecord] = []
     public var hiddenRecordingCount: Int = 0
     public var deliveriesByRecordingID: [String: [DeliveryRecord]] = [:]
+    public var aiSummaryAvailableByRecordingID: [String: Bool] = [:]
 
     public var modelStatus: WorkerModelStatus = WorkerModelStatus(ready: false, models: [:])
     public var modelDownloadProgress: [String: Double] = [:]
@@ -270,6 +317,10 @@ public final class AppViewModel {
 
     public var isTestingAI: Bool = false
     public var aiTestResult: String?
+    private var verifiedAIConnectionSignatures: [AIProviderPreset: String] = [:]
+    public var verifiedAIConnectionSignature: String? {
+        verifiedAIConnectionSignatures[config.ai.provider]
+    }
     public var isTestingFeishu: Bool = false
     public var feishuTestResult: String?
 
@@ -297,22 +348,97 @@ public final class AppViewModel {
         !hasCompletedRequiredSetup || !hasCompletedOnboardingWizard
     }
 
+    public static func areAICredentialsComplete(
+        baseURLString: String,
+        apiKey: String,
+        model: String
+    ) -> Bool {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty,
+              !trimmedModel.isEmpty,
+              let url = URL(string: trimmedURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            return false
+        }
+        return true
+    }
+
+    public var hasCompleteAICredentials: Bool {
+        Self.areAICredentialsComplete(
+            baseURLString: config.ai.baseURL,
+            apiKey: aiAPIKey,
+            model: config.ai.model
+        )
+    }
+
+    public static func aiConnectionSignature(
+        provider: AIProviderPreset,
+        baseURL: String,
+        model: String,
+        apiKey: String
+    ) -> String {
+        [
+            provider.rawValue,
+            baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            model.trimmingCharacters(in: .whitespacesAndNewlines),
+            apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+        ].joined(separator: "|")
+    }
+
+    public var currentAIConnectionSignature: String {
+        Self.aiConnectionSignature(
+            provider: config.ai.provider,
+            baseURL: config.ai.baseURL,
+            model: config.ai.model,
+            apiKey: aiAPIKey
+        )
+    }
+
+    public var isAIConnectionVerified: Bool {
+        hasCompleteAICredentials && verifiedAIConnectionSignatures[config.ai.provider] == currentAIConnectionSignature
+    }
+
+    public var isAISummaryEnabled: Bool {
+        isAIConnectionVerified && !config.localOnlyMode
+    }
+
     public var isAIReady: Bool {
-        let trimmedKey = aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedURL = config.ai.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !config.localOnlyMode && !trimmedKey.isEmpty && URL(string: trimmedURL) != nil
+        isAISummaryEnabled
     }
 
     public var effectiveAIModeLabel: String {
-        if config.localOnlyMode {
-            return "仅本地模式"
+        if isAISummaryEnabled {
+            return "AI 总结已就绪"
         }
-        return isAIReady ? "AI 整理已就绪" : "AI 未配置（当前仅本地）"
+        if isAIConnectionVerified && config.localOnlyMode {
+            return "仅本地模式（AI 已关闭）"
+        }
+        return "AI 未配置（当前仅本地）"
+    }
+
+    public func selectAIProvider(_ provider: AIProviderPreset) {
+        guard provider != config.ai.provider else { return }
+        let previousProvider = config.ai.provider
+        aiAPIKeysByProvider[previousProvider] = aiAPIKey
+        let previousVerified = isAIConnectionVerified
+        if !previousVerified {
+            verifiedAIConnectionSignatures.removeValue(forKey: previousProvider)
+        }
+        config.ai.switchProvider(to: provider, currentProviderVerified: previousVerified)
+        aiAPIKey = aiAPIKeysByProvider[provider] ?? ""
+        aiTestResult = nil
+        autoSaveNow()
     }
 
     public var attentionRecordingCount: Int {
         allRecordings.filter { record in
-            record.status == .failed || RecordingDisplay.isInProgress(record.status)
+            record.status == .failed
+                || RecordingDisplay.isInProgress(record.status)
+                || hasFailedDelivery(for: record.id)
         }.count
     }
 
@@ -347,7 +473,7 @@ public final class AppViewModel {
     private var coordinator: PipelineCoordinator?
 
     private var progressTask: Task<Void, Never>?
-    private var autoSaveTask: Task<Void, Never>?
+    private var pendingSaveTask: Task<Void, Never>?
     private var saveStatusResetTask: Task<Void, Never>?
     private var scanFeedbackResetTask: Task<Void, Never>?
     private var needsFollowUpRescan = false
@@ -369,9 +495,38 @@ public final class AppViewModel {
             lastError = "加载配置失败: \(error.localizedDescription)"
         }
 
-        aiAPIKey = (try? await secretStore.get(SecretKeys.aiAPIKey)) ?? ""
+        var loadedAIKeys: [AIProviderPreset: String] = [:]
+        for preset in AIProviderPreset.allCases {
+            loadedAIKeys[preset] = (try? await secretStore.get(SecretKeys.aiAPIKey(for: preset))) ?? ""
+        }
+        if (loadedAIKeys[config.ai.provider] ?? "").isEmpty {
+            let legacyKey = (try? await secretStore.get(SecretKeys.aiAPIKey)) ?? ""
+            if !legacyKey.isEmpty {
+                loadedAIKeys[config.ai.provider] = legacyKey
+            }
+        }
+        aiAPIKeysByProvider = loadedAIKeys
+        aiAPIKey = aiAPIKeysByProvider[config.ai.provider] ?? ""
         feishuAppSecret = (try? await secretStore.get(SecretKeys.feishuAppSecret)) ?? ""
         feishuWebhookSecret = (try? await secretStore.get(SecretKeys.feishuWebhookSecret)) ?? ""
+
+        var rebuiltVerifiedSignatures: [AIProviderPreset: String] = [:]
+        for preset in AIProviderPreset.allCases {
+            let profile = config.ai.profile(for: preset)
+            let key = aiAPIKeysByProvider[preset] ?? ""
+            if profile.isConnectionVerified
+                && Self.areAICredentialsComplete(baseURLString: profile.baseURL, apiKey: key, model: profile.model) {
+                rebuiltVerifiedSignatures[preset] = Self.aiConnectionSignature(
+                    provider: preset,
+                    baseURL: profile.baseURL,
+                    model: profile.model,
+                    apiKey: key
+                )
+            }
+        }
+        verifiedAIConnectionSignatures = rebuiltVerifiedSignatures
+        config.ai.syncCurrentProviderProfile(isVerified: isAIConnectionVerified)
+        savedSettingsSnapshot = currentSettingsSnapshot
 
         do {
             stateStore = try SQLiteStateStore()
@@ -421,8 +576,8 @@ public final class AppViewModel {
     }
 
     public func shutdown() async {
-        autoSaveTask?.cancel()
-        autoSaveTask = nil
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
         saveStatusResetTask?.cancel()
         saveStatusResetTask = nil
         scanFeedbackResetTask?.cancel()
@@ -474,9 +629,7 @@ public final class AppViewModel {
 
     public func completeOnboarding(localOnly: Bool) async {
         guard hasCompletedRequiredSetup else { return }
-        if localOnly {
-            config.localOnlyMode = true
-        }
+        config.localOnlyMode = localOnly || !isAIConnectionVerified
         await saveConfig()
         try? await stateStore?.setAppState(key: Self.onboardingCompletedKey, value: "true")
         hasCompletedOnboardingWizard = true
@@ -684,11 +837,28 @@ public final class AppViewModel {
             recentRecordings = Array(visibleRecords.filter { $0.status != .ignoredExisting }.prefix(10))
 
             var deliveryMap: [String: [DeliveryRecord]] = [:]
+            var summaryAvailabilityMap: [String: Bool] = [:]
+            let artifactDecoder = JSONDecoder()
             for record in visibleRecords where record.status != .ignoredExisting {
                 let deliveries = (try? await stateStore.deliveries(forRecordingID: record.id)) ?? []
                 deliveryMap[record.id] = deliveries
+
+                if let mdPath = record.localMarkdownPath, !mdPath.isEmpty,
+                   !LocalMarkdownArchive.isDialogueFilePath(mdPath) {
+                    if let artifactPath = record.artifactJSONPath,
+                       !artifactPath.isEmpty,
+                       let data = try? Data(contentsOf: URL(fileURLWithPath: artifactPath)),
+                       let artifact = try? artifactDecoder.decode(MeetingArtifact.self, from: data) {
+                        summaryAvailabilityMap[record.id] = artifact.hasAISummary
+                    } else {
+                        summaryAvailabilityMap[record.id] = true
+                    }
+                } else {
+                    summaryAvailabilityMap[record.id] = false
+                }
             }
             deliveriesByRecordingID = deliveryMap
+            aiSummaryAvailableByRecordingID = summaryAvailabilityMap
         } catch {
             lastError = "读取录音记录失败: \(error.localizedDescription)"
         }
@@ -838,9 +1008,23 @@ public final class AppViewModel {
     }
 
     public func dialogueMarkdownPath(for record: RecordingRecord) -> String? {
-        guard let summaryPath = record.localMarkdownPath, !summaryPath.isEmpty else { return nil }
-        let url = LocalMarkdownArchive.dialogueFileURL(forSummaryPath: summaryPath)
+        guard let mdPath = record.localMarkdownPath, !mdPath.isEmpty else { return nil }
+        if LocalMarkdownArchive.isDialogueFilePath(mdPath) {
+            return FileManager.default.fileExists(atPath: mdPath) ? mdPath : nil
+        }
+        let url = LocalMarkdownArchive.dialogueFileURL(forSummaryPath: mdPath)
         return FileManager.default.fileExists(atPath: url.path) ? url.path : nil
+    }
+
+    public func summaryMarkdownPath(for record: RecordingRecord) -> String? {
+        guard let mdPath = record.localMarkdownPath,
+              !mdPath.isEmpty,
+              !LocalMarkdownArchive.isDialogueFilePath(mdPath),
+              aiSummaryAvailableByRecordingID[record.id] ?? true,
+              FileManager.default.fileExists(atPath: mdPath) else {
+            return nil
+        }
+        return mdPath
     }
 
     public func workspaceDirectoryURL(for record: RecordingRecord) -> URL? {
@@ -851,6 +1035,24 @@ public final class AppViewModel {
             }
             if FileManager.default.fileExists(atPath: mdPath) {
                 return URL(fileURLWithPath: mdPath).deletingLastPathComponent()
+            }
+        }
+        if let summaryTitle = record.summaryTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summaryTitle.isEmpty {
+            let preferredTitle = RecordingTitleHelper.preferredArchiveTitle(
+                summaryTitle: summaryTitle,
+                sourceTitle: record.title,
+                recordedAt: record.recordedAt
+            )
+            let archiveRoot = PipelineCoordinator.resolvedArchiveRoot(config: config)
+            let summaryDir = LocalMarkdownArchive.workspaceDirectoryURL(
+                baseDirectory: archiveRoot,
+                archiveTitle: preferredTitle,
+                recordedAt: record.recordedAt
+            )
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: summaryDir.path, isDirectory: &isDir), isDir.boolValue {
+                return summaryDir
             }
         }
         return initialWorkspaceDirectoryIfExists(for: record)
@@ -918,6 +1120,7 @@ public final class AppViewModel {
             .first(where: { delivery in
                 guard delivery.channelType == .archive,
                       delivery.channelID != "local_markdown",
+                      delivery.status == .success,
                       let url = delivery.externalURL?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !url.isEmpty else {
                     return false
@@ -941,34 +1144,40 @@ public final class AppViewModel {
 
     // MARK: - Config, Auto-Save & Secrets
 
-    public func scheduleAutoSave(immediate: Bool = false) {
-        guard hasFinishedInitialBootstrap else { return }
-        autoSaveTask?.cancel()
-        if immediate {
-            autoSaveTask = Task { [weak self] in
-                await self?.saveConfig()
-            }
-        } else {
-            autoSaveTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(500))
-                guard !Task.isCancelled else { return }
-                await self?.saveConfig()
-            }
+    public func autoSaveNow() {
+        guard hasFinishedInitialBootstrap, !needsOnboarding, hasUnsavedSettingsChanges else { return }
+        pendingSaveTask?.cancel()
+        pendingSaveTask = Task { [weak self] in
+            await self?.saveConfig()
         }
     }
 
-    public func flushPendingAutoSave() async {
-        guard let pending = autoSaveTask else { return }
-        pending.cancel()
-        autoSaveTask = nil
+    public func flushAutoSave() async {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        guard hasFinishedInitialBootstrap, !needsOnboarding, hasUnsavedSettingsChanges else { return }
         await saveConfig()
     }
 
-    public func saveConfig() async {
+    @discardableResult
+    public func saveConfig() async -> Bool {
         saveStatusResetTask?.cancel()
         saveStatus = .saving
+        aiAPIKeysByProvider[config.ai.provider] = aiAPIKey
+        if !isAIConnectionVerified {
+            verifiedAIConnectionSignatures.removeValue(forKey: config.ai.provider)
+        }
+        config.ai.syncCurrentProviderProfile(isVerified: isAIConnectionVerified)
         do {
             try await configStore.save(config)
+            for preset in AIProviderPreset.allCases {
+                let rawKey = aiAPIKeysByProvider[preset] ?? ""
+                if rawKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    try? await secretStore.delete(SecretKeys.aiAPIKey(for: preset))
+                } else {
+                    try await secretStore.set(rawKey, for: SecretKeys.aiAPIKey(for: preset))
+                }
+            }
             if aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 try? await secretStore.delete(SecretKeys.aiAPIKey)
             } else {
@@ -986,6 +1195,8 @@ public final class AppViewModel {
             } else {
                 try await secretStore.set(feishuWebhookSecret, for: SecretKeys.feishuWebhookSecret)
             }
+
+            savedSettingsSnapshot = currentSettingsSnapshot
 
             try? loginItemManager.setEnabled(config.launchAtLogin)
             await powerManager.setMode(config.powerMode)
@@ -1014,10 +1225,12 @@ public final class AppViewModel {
                     self?.saveStatus = .idle
                 }
             }
+            return true
         } catch {
             let message = "保存设置失败: \(error.localizedDescription)"
             lastError = message
             saveStatus = .failed(error.localizedDescription)
+            return false
         }
     }
 
@@ -1046,7 +1259,11 @@ public final class AppViewModel {
         aiTestResult = nil
         defer { isTestingAI = false }
 
-        guard let baseURL = URL(string: config.ai.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        let trimmedURL = config.ai.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let baseURL = URL(string: trimmedURL),
+              let scheme = baseURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              baseURL.host != nil else {
             aiTestResult = "连接失败: Base URL 无效"
             return
         }
@@ -1055,15 +1272,28 @@ public final class AppViewModel {
             aiTestResult = "连接失败: 请先填写 API Key"
             return
         }
+        let model = config.ai.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            aiTestResult = "连接失败: 请先填写模型名称"
+            return
+        }
 
+        let signature = currentAIConnectionSignature
         let client = OpenAICompatibleClient(
             baseURL: baseURL,
             apiKey: key,
-            model: config.ai.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            model: model
         )
         do {
             try await client.testConnection()
-            aiTestResult = "连接成功"
+            verifiedAIConnectionSignatures[config.ai.provider] = signature
+            aiAPIKeysByProvider[config.ai.provider] = aiAPIKey
+            config.ai.syncCurrentProviderProfile(isVerified: true)
+            config.localOnlyMode = false
+            aiTestResult = "连接成功，已默认启用 AI 总结"
+            if !needsOnboarding {
+                await saveConfig()
+            }
         } catch {
             aiTestResult = "连接失败: \(error.localizedDescription)"
         }
@@ -1164,7 +1394,7 @@ public final class AppViewModel {
             config.feishu.receiveIDType = .openID
             config.feishu.receiveID = user.openID
             feishuUserLookupResult = "已匹配并填入 open_id: \(user.openID)"
-            scheduleAutoSave(immediate: true)
+            autoSaveNow()
         } catch {
             feishuUserLookupResult = error.localizedDescription
         }
@@ -1191,7 +1421,7 @@ public final class AppViewModel {
             } else if config.feishu.receiveID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 config.feishu.receiveIDType = .chatID
                 config.feishu.receiveID = chats[0].id
-                scheduleAutoSave(immediate: true)
+                autoSaveNow()
             }
         } catch {
             feishuChatsError = "拉取群聊失败: \(error.localizedDescription)"
@@ -1220,7 +1450,7 @@ public final class AppViewModel {
             )
             config.feishu.rootFolderToken = result.folderToken
             feishuCreatedFolderURL = result.folderURL
-            scheduleAutoSave(immediate: true)
+            autoSaveNow()
 
             let actionText = result.createdNew ? "已创建「书记员归档」目录" : "已关联现有「书记员归档」目录"
             if result.sharedWithTarget {
@@ -1449,7 +1679,7 @@ public final class AppViewModel {
         let postProcessor = DynamicPostProcessor(
             configProvider: { [weak self] in
                 await MainActor.run {
-                    self?.config ?? ClerkConfig()
+                    self?.savedSettingsSnapshot?.config ?? self?.config ?? ClerkConfig()
                 }
             },
             secretStore: secretStore
@@ -1508,7 +1738,7 @@ public final class AppViewModel {
             stateStore: stateStore,
             configProvider: { [weak self] in
                 await MainActor.run {
-                    self?.config ?? ClerkConfig()
+                    self?.savedSettingsSnapshot?.config ?? self?.config ?? ClerkConfig()
                 }
             },
             normalizer: normalizer,

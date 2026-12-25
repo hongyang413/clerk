@@ -47,7 +47,15 @@ public final class LocalMarkdownArchive: ArchiveTarget, Sendable {
         workspaceDirectory.appendingPathComponent("\(archiveTitle)_对话实录.md", isDirectory: false)
     }
 
+    public static func isDialogueFilePath(_ path: String) -> Bool {
+        let base = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        return base.hasSuffix("_对话实录")
+    }
+
     public static func dialogueFileURL(forSummaryPath summaryPath: String) -> URL {
+        if isDialogueFilePath(summaryPath) {
+            return URL(fileURLWithPath: summaryPath)
+        }
         let summaryURL = URL(fileURLWithPath: summaryPath)
         let dir = summaryURL.deletingLastPathComponent()
         let base = summaryURL.deletingPathExtension().lastPathComponent
@@ -101,19 +109,34 @@ public final class LocalMarkdownArchive: ArchiveTarget, Sendable {
 
         let dialogueFilename = dialogueURL.lastPathComponent
         let dialogueMarkdown = renderDialogueMarkdown(artifact: artifact)
-        let summaryMarkdown = renderMarkdown(artifact: artifact, dialogueFilename: dialogueFilename)
-
-        guard let summaryData = summaryMarkdown.data(using: .utf8),
-              let dialogueData = dialogueMarkdown.data(using: .utf8) else {
+        guard let dialogueData = dialogueMarkdown.data(using: .utf8) else {
             throw IntegrationError.invalidConfiguration("Failed to encode Markdown as UTF-8")
         }
         try dialogueData.write(to: dialogueURL, options: .atomic)
-        try summaryData.write(to: summaryURL, options: .atomic)
+
+        if artifact.hasAISummary {
+            let summaryMarkdown = renderMarkdown(artifact: artifact, dialogueFilename: dialogueFilename)
+            guard let summaryData = summaryMarkdown.data(using: .utf8) else {
+                throw IntegrationError.invalidConfiguration("Failed to encode Markdown as UTF-8")
+            }
+            try summaryData.write(to: summaryURL, options: .atomic)
+
+            return ArchiveRecord(
+                targetID: id,
+                title: artifact.title,
+                location: summaryURL.path,
+                externalID: dialogueURL.path
+            )
+        }
+
+        if FileManager.default.fileExists(atPath: summaryURL.path) {
+            try? FileManager.default.removeItem(at: summaryURL)
+        }
 
         return ArchiveRecord(
             targetID: id,
             title: artifact.title,
-            location: summaryURL.path,
+            location: dialogueURL.path,
             externalID: dialogueURL.path
         )
     }

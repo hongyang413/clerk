@@ -104,50 +104,204 @@ public enum DefaultAIPrompts {
     """
 }
 
+public enum AIProviderPreset: String, Codable, Sendable, CaseIterable, Identifiable {
+    case openAI = "openai"
+    case deepSeek = "deepseek"
+    case dashScope = "dashscope"
+    case volcengine = "volcengine"
+    case custom = "custom"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .openAI: return "OpenAI"
+        case .deepSeek: return "DeepSeek"
+        case .dashScope: return "通义千问 (DashScope)"
+        case .volcengine: return "豆包 / 火山方舟"
+        case .custom: return "自定义（OpenAI 兼容）"
+        }
+    }
+
+    public var fixedBaseURL: String? {
+        switch self {
+        case .openAI: return "https://api.openai.com/v1"
+        case .deepSeek: return "https://api.deepseek.com/v1"
+        case .dashScope: return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        case .volcengine: return "https://ark.cn-beijing.volces.com/api/v3"
+        case .custom: return nil
+        }
+    }
+
+    public var modelPlaceholder: String {
+        switch self {
+        case .openAI: return "例如 gpt-4o-mini / gpt-4.1"
+        case .deepSeek: return "例如 deepseek-chat"
+        case .dashScope: return "例如 qwen-plus / qwen-max"
+        case .volcengine: return "请输入模型名称或推理接入点 ID"
+        case .custom: return "请输入模型名称"
+        }
+    }
+
+    public static func infer(fromBaseURL rawURL: String) -> AIProviderPreset {
+        let normalized = rawURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+        guard !normalized.isEmpty else { return .openAI }
+
+        switch normalized {
+        case "https://api.openai.com/v1", "https://api.openai.com":
+            return .openAI
+        case "https://api.deepseek.com/v1", "https://api.deepseek.com":
+            return .deepSeek
+        case "https://dashscope.aliyuncs.com/compatible-mode/v1", "https://dashscope.aliyuncs.com/compatible-mode":
+            return .dashScope
+        case "https://ark.cn-beijing.volces.com/api/v3", "https://ark.cn-beijing.volces.com/api":
+            return .volcengine
+        default:
+            return .custom
+        }
+    }
+}
+
+public struct AIProviderProfile: Codable, Sendable, Equatable {
+    public var baseURL: String
+    public var model: String
+    public var isConnectionVerified: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case baseURL
+        case model
+        case isConnectionVerified
+    }
+
+    public init(
+        baseURL: String = "",
+        model: String = "",
+        isConnectionVerified: Bool = false
+    ) {
+        self.baseURL = baseURL
+        self.model = model
+        self.isConnectionVerified = isConnectionVerified
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
+        self.isConnectionVerified = try container.decodeIfPresent(Bool.self, forKey: .isConnectionVerified) ?? false
+    }
+}
+
 public struct AIConfig: Codable, Sendable, Equatable {
+    public var provider: AIProviderPreset
     public var baseURL: String
     public var model: String
     public var chunkCharacterLimit: Int
     public var customDialoguePrompt: String?
     public var customSummaryPrompt: String?
     public var domainGlossary: [String]
+    public var providerProfiles: [String: AIProviderProfile]
 
     enum CodingKeys: String, CodingKey {
+        case provider
         case baseURL
         case model
         case chunkCharacterLimit
         case customDialoguePrompt
         case customSummaryPrompt
         case domainGlossary
+        case providerProfiles
     }
 
     public init(
-        baseURL: String = "https://api.openai.com/v1",
-        model: String = "gpt-4o-mini",
+        provider: AIProviderPreset = .openAI,
+        baseURL: String? = nil,
+        model: String = "",
         chunkCharacterLimit: Int = 15_000,
         customDialoguePrompt: String? = nil,
         customSummaryPrompt: String? = nil,
-        domainGlossary: [String] = []
+        domainGlossary: [String] = [],
+        providerProfiles: [String: AIProviderProfile] = [:]
     ) {
-        self.baseURL = baseURL
+        self.provider = provider
+        self.baseURL = baseURL ?? provider.fixedBaseURL ?? ""
         self.model = model
         self.chunkCharacterLimit = chunkCharacterLimit
         self.customDialoguePrompt = customDialoguePrompt
         self.customSummaryPrompt = customSummaryPrompt
         self.domainGlossary = Self.normalizeGlossaryEntries(domainGlossary)
+        self.providerProfiles = providerProfiles
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = AIConfig()
-        self.baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? defaults.baseURL
-        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        let decodedBaseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? defaults.baseURL
+        self.baseURL = decodedBaseURL
+        if container.contains(.provider) {
+            self.provider = try container.decodeIfPresent(AIProviderPreset.self, forKey: .provider)
+                ?? AIProviderPreset.infer(fromBaseURL: decodedBaseURL)
+        } else {
+            self.provider = AIProviderPreset.infer(fromBaseURL: decodedBaseURL)
+        }
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
         self.chunkCharacterLimit = try container.decodeIfPresent(Int.self, forKey: .chunkCharacterLimit) ?? defaults.chunkCharacterLimit
         self.customDialoguePrompt = try container.decodeIfPresent(String.self, forKey: .customDialoguePrompt)
         self.customSummaryPrompt = try container.decodeIfPresent(String.self, forKey: .customSummaryPrompt)
         self.domainGlossary = Self.normalizeGlossaryEntries(
             try container.decodeIfPresent([String].self, forKey: .domainGlossary) ?? defaults.domainGlossary
         )
+        var profiles = try container.decodeIfPresent([String: AIProviderProfile].self, forKey: .providerProfiles) ?? [:]
+        if !container.contains(.providerProfiles) {
+            let trimmedModel = self.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedURL = self.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedModel.isEmpty || (self.provider == .custom && !trimmedURL.isEmpty) {
+                profiles[self.provider.rawValue] = AIProviderProfile(
+                    baseURL: self.provider.fixedBaseURL ?? self.baseURL,
+                    model: self.model,
+                    isConnectionVerified: true
+                )
+            }
+        }
+        self.providerProfiles = profiles
+    }
+
+    public func profile(for provider: AIProviderPreset) -> AIProviderProfile {
+        if let stored = providerProfiles[provider.rawValue] {
+            return AIProviderProfile(
+                baseURL: provider.fixedBaseURL ?? stored.baseURL,
+                model: stored.model,
+                isConnectionVerified: stored.isConnectionVerified
+            )
+        }
+        return AIProviderProfile(
+            baseURL: provider.fixedBaseURL ?? "",
+            model: "",
+            isConnectionVerified: false
+        )
+    }
+
+    public mutating func syncCurrentProviderProfile(isVerified: Bool? = nil) {
+        let existing = providerProfiles[provider.rawValue]
+        providerProfiles[provider.rawValue] = AIProviderProfile(
+            baseURL: provider.fixedBaseURL ?? baseURL,
+            model: model,
+            isConnectionVerified: isVerified ?? existing?.isConnectionVerified ?? false
+        )
+    }
+
+    public mutating func switchProvider(
+        to newProvider: AIProviderPreset,
+        currentProviderVerified: Bool? = nil
+    ) {
+        guard newProvider != provider else { return }
+        syncCurrentProviderProfile(isVerified: currentProviderVerified)
+        provider = newProvider
+        let next = profile(for: newProvider)
+        baseURL = newProvider.fixedBaseURL ?? next.baseURL
+        model = next.model
     }
 
     public static func parseDomainGlossary(_ raw: String) -> [String] {

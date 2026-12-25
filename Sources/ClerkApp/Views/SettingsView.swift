@@ -8,13 +8,18 @@ import SwiftUI
 struct GeneralSettingsView: View {
     @Bindable var viewModel: AppViewModel
     @State private var showAdvanced = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case archiveDirectory
+    }
 
     var body: some View {
         Form {
             Section("启动与电源") {
                 Toggle("登录时自动启动 Clerk", isOn: $viewModel.config.launchAtLogin)
                     .onChange(of: viewModel.config.launchAtLogin) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: true)
+                        viewModel.autoSaveNow()
                     }
 
                 Picker("防休眠策略", selection: $viewModel.config.powerMode) {
@@ -24,7 +29,7 @@ struct GeneralSettingsView: View {
                         .tag(PowerMode.realtimeAlwaysOn)
                 }
                 .onChange(of: viewModel.config.powerMode) { _, _ in
-                    viewModel.scheduleAutoSave(immediate: true)
+                    viewModel.autoSaveNow()
                 }
 
                 Text(
@@ -39,22 +44,25 @@ struct GeneralSettingsView: View {
             Section("本地归档") {
                 HStack {
                     TextField("本地 Markdown 归档目录", text: $viewModel.config.localArchiveDirectory)
-                        .onChange(of: viewModel.config.localArchiveDirectory) { _, _ in
-                            viewModel.scheduleAutoSave(immediate: false)
+                        .focused($focusedField, equals: .archiveDirectory)
+                        .onSubmit {
+                            viewModel.autoSaveNow()
                         }
                     Button("选择…") {
                         chooseArchiveDirectory()
                     }
+                    .buttonStyle(.clerkSecondary)
                     Button("打开") {
                         viewModel.openArchiveDirectory()
                     }
+                    .buttonStyle(.clerkSecondary)
                 }
             }
 
             Section("调试模式（Debug）") {
                 Toggle("开启 Debug 调试文档输出", isOn: $viewModel.config.debugModeEnabled)
                     .onChange(of: viewModel.config.debugModeEnabled) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: true)
+                        viewModel.autoSaveNow()
                     }
 
                 Text("开启后，每次处理录音都会在该录音工作目录的 debug 子目录中生成 01_asr.log、02a_diarization_speech_swift.log、02b_diarization_argmax.log、03_aligned.log、04_compressed_input.log、05_llm_io.log 与 06_final_artifact.log 纯文本调试日志，便于排查转写、双引擎说话人分离、对齐与大模型输入输出效果。")
@@ -66,6 +74,7 @@ struct GeneralSettingsView: View {
                     Button("打开归档根目录") {
                         viewModel.openArchiveDirectory()
                     }
+                    .buttonStyle(.clerkSecondary)
                 }
             }
 
@@ -96,17 +105,20 @@ struct GeneralSettingsView: View {
                     Button("查看扫描日志") {
                         viewModel.openVoiceMemosScanLog()
                     }
+                    .buttonStyle(.clerkSecondary)
                     Button("导出脱敏诊断日志…") {
                         Task { await viewModel.exportRedactedDiagnostics() }
                     }
+                    .buttonStyle(.clerkSecondary)
                 }
             }
 
             Section {
-                DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
+                ClerkDisclosureHeader(title: "高级选项", isExpanded: $showAdvanced)
+                if showAdvanced {
                     Toggle("文件哈希变更时重新处理（二次裁剪兼容）", isOn: $viewModel.config.reprocessOnHashChange)
                         .onChange(of: viewModel.config.reprocessOnHashChange) { _, _ in
-                            viewModel.scheduleAutoSave(immediate: true)
+                            viewModel.autoSaveNow()
                         }
                 }
             }
@@ -119,7 +131,7 @@ struct GeneralSettingsView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 52, height: 52)
                     VStack(alignment: .leading, spacing: 3) {
-                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
                         Text("Clerk（书记员）")
                             .font(.headline)
                         Text("v\(appVersion) · Pure Swift · Native macOS 14+")
@@ -145,8 +157,13 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: focusedField) { oldValue, newValue in
+            if oldValue != nil && oldValue != newValue {
+                viewModel.autoSaveNow()
+            }
+        }
         .onDisappear {
-            Task { await viewModel.flushPendingAutoSave() }
+            Task { await viewModel.flushAutoSave() }
         }
     }
 
@@ -157,16 +174,76 @@ struct GeneralSettingsView: View {
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
             viewModel.config.localArchiveDirectory = url.path
-            viewModel.scheduleAutoSave(immediate: true)
+            viewModel.autoSaveNow()
         }
     }
 }
 
-// MARK: - 2. 本地语音模型
+// MARK: - Shared Controls
+
+struct RevealableSecretField: View {
+    @Binding var text: String
+    var prompt: String
+    var roundedBorder: Bool = false
+    var onCommit: () -> Void = {}
+    @State private var isRevealed = false
+    @FocusState private var isFieldFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if roundedBorder {
+                fieldContent
+                    .textFieldStyle(.roundedBorder)
+            } else {
+                fieldContent
+            }
+
+            Button {
+                isRevealed.toggle()
+            } label: {
+                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.clerkSubtleIcon)
+            .help(isRevealed ? "隐藏 API Key" : "显示 API Key")
+            .accessibilityLabel(isRevealed ? "隐藏 API Key" : "显示 API Key")
+        }
+        .onChange(of: isFieldFocused) { oldValue, newValue in
+            if oldValue && !newValue {
+                onCommit()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var fieldContent: some View {
+        if isRevealed {
+            TextField("", text: $text, prompt: Text(prompt))
+                .focused($isFieldFocused)
+                .onSubmit {
+                    onCommit()
+                }
+        } else {
+            SecureField("", text: $text, prompt: Text(prompt))
+                .focused($isFieldFocused)
+                .onSubmit {
+                    onCommit()
+                }
+        }
+    }
+}
+
+// MARK: - 2. 本地模型
 
 struct ModelsAudioSettingsView: View {
     @Bindable var viewModel: AppViewModel
     @State private var showAdvanced = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case threshold
+        case externalSocket
+    }
 
     private static let knownASRModels: [(id: String, title: String)] = [
         ("qwen3-asr-1.7b-8bit", "Qwen3-ASR 1.7B (8-bit，推荐)"),
@@ -188,11 +265,13 @@ struct ModelsAudioSettingsView: View {
                     Button("下载缺失模型") {
                         Task { await viewModel.downloadAllMissingModels() }
                     }
+                    .buttonStyle(.clerkSecondary)
                     .disabled(viewModel.areUserManagedModelsReady || viewModel.isDownloadingModels)
 
                     Button("刷新状态") {
                         Task { await viewModel.refreshModelStatus() }
                     }
+                    .buttonStyle(.clerkSecondary)
                 }
             }
 
@@ -206,7 +285,7 @@ struct ModelsAudioSettingsView: View {
                     }
                 }
                 .onChange(of: viewModel.config.asrModel) { _, _ in
-                    viewModel.scheduleAutoSave(immediate: true)
+                    viewModel.autoSaveNow()
                 }
 
                 Picker("识别语言", selection: $viewModel.config.asrLanguage) {
@@ -215,17 +294,17 @@ struct ModelsAudioSettingsView: View {
                     Text("English").tag("en")
                 }
                 .onChange(of: viewModel.config.asrLanguage) { _, _ in
-                    viewModel.scheduleAutoSave(immediate: true)
+                    viewModel.autoSaveNow()
                 }
 
                 Toggle("启用说话人分离 (speech-swift + Argmax)", isOn: $viewModel.config.diarizationEnabled)
                     .onChange(of: viewModel.config.diarizationEnabled) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: true)
+                        viewModel.autoSaveNow()
                     }
 
                 Toggle("启用字词级时间戳对齐", isOn: $viewModel.config.enableForcedAligner)
                     .onChange(of: viewModel.config.enableForcedAligner) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: true)
+                        viewModel.autoSaveNow()
                     }
 
                 Text("开启字词级时间戳对齐可显著提升说话人与字幕分段匹配的精准度。")
@@ -234,7 +313,8 @@ struct ModelsAudioSettingsView: View {
             }
 
             Section {
-                DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
+                ClerkDisclosureHeader(title: "高级选项", isExpanded: $showAdvanced)
+                if showAdvanced {
                     HStack {
                         Text("短录音跳过分离阈值（秒）")
                         Spacer()
@@ -245,8 +325,9 @@ struct ModelsAudioSettingsView: View {
                         )
                         .frame(width: 70)
                         .multilineTextAlignment(.trailing)
-                        .onChange(of: viewModel.config.shortRecordingDiarizationThresholdSeconds) { _, _ in
-                            viewModel.scheduleAutoSave(immediate: false)
+                        .focused($focusedField, equals: .threshold)
+                        .onSubmit {
+                            viewModel.autoSaveNow()
                         }
                     }
 
@@ -259,12 +340,21 @@ struct ModelsAudioSettingsView: View {
                         "外部 Worker Socket 路径（可选，留空使用内置）",
                         text: externalSocketBinding
                     )
+                    .focused($focusedField, equals: .externalSocket)
+                    .onSubmit {
+                        viewModel.autoSaveNow()
+                    }
                 }
             }
         }
         .formStyle(.grouped)
+        .onChange(of: focusedField) { oldValue, newValue in
+            if oldValue != nil && oldValue != newValue {
+                viewModel.autoSaveNow()
+            }
+        }
         .onDisappear {
-            Task { await viewModel.flushPendingAutoSave() }
+            Task { await viewModel.flushAutoSave() }
         }
     }
 
@@ -280,7 +370,7 @@ struct ModelsAudioSettingsView: View {
                 viewModel.config.workerMemoryMode = isResident
                     ? .alwaysResident
                     : .lazyIdleExit(timeoutSeconds: 600)
-                viewModel.scheduleAutoSave(immediate: true)
+                viewModel.autoSaveNow()
             }
         )
     }
@@ -290,7 +380,6 @@ struct ModelsAudioSettingsView: View {
             get: { viewModel.config.externalWorkerSocketPath ?? "" },
             set: {
                 viewModel.config.externalWorkerSocketPath = $0.isEmpty ? nil : $0
-                viewModel.scheduleAutoSave(immediate: false)
             }
         )
     }
@@ -303,64 +392,88 @@ struct RemoteAISettingsView: View {
     @State private var showAdvanced = false
     @State private var glossaryDraft = ""
     @State private var hasLoadedGlossary = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case baseURL
+        case model
+        case glossary
+        case summaryPrompt
+        case chunkLimit
+    }
+
+    private var aiProviderBinding: Binding<AIProviderPreset> {
+        Binding(
+            get: { viewModel.config.ai.provider },
+            set: { viewModel.selectAIProvider($0) }
+        )
+    }
+
+    private var aiSummaryEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.isAISummaryEnabled },
+            set: { isEnabled in
+                guard viewModel.isAIConnectionVerified else { return }
+                viewModel.config.localOnlyMode = !isEnabled
+                viewModel.autoSaveNow()
+            }
+        )
+    }
 
     var body: some View {
         Form {
-            Section("隐私总开关") {
-                Toggle("仅本地转写，不调用远端 AI", isOn: $viewModel.config.localOnlyMode)
-                    .onChange(of: viewModel.config.localOnlyMode) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: true)
+            Section("AI 模型配置") {
+                Picker("模型服务商", selection: aiProviderBinding) {
+                    ForEach(AIProviderPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
                     }
-
-                Text("开启后仅使用本地模型完成语音转写与说话人分离，不向任何远端服务发送文本。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("OpenAI 兼容接口") {
-                HStack {
-                    Text("常用服务商预设")
-                    Spacer()
-                    Menu("选择预设…") {
-                        Button("OpenAI") {
-                            applyPreset(baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini")
-                        }
-                        Button("DeepSeek") {
-                            applyPreset(baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")
-                        }
-                        Button("通义千问 (DashScope)") {
-                            applyPreset(baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus")
-                        }
-                        Button("豆包 / 火山方舟") {
-                            applyPreset(baseURL: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-pro-32k")
-                        }
-                    }
-                    .controlSize(.small)
                 }
 
-                TextField("Base URL", text: $viewModel.config.ai.baseURL)
-                    .onChange(of: viewModel.config.ai.baseURL) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: false)
+                if let fixedURL = viewModel.config.ai.provider.fixedBaseURL {
+                    LabeledContent("Base URL") {
+                        Text(fixedURL)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
+                } else {
+                    TextField(
+                        "Base URL",
+                        text: $viewModel.config.ai.baseURL,
+                        prompt: Text("https://your-endpoint.example.com/v1")
+                    )
+                    .focused($focusedField, equals: .baseURL)
+                    .onSubmit {
+                        viewModel.autoSaveNow()
+                    }
+                }
 
-                SecureField("API Key", text: $viewModel.aiAPIKey)
-                    .onChange(of: viewModel.aiAPIKey) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: false)
-                    }
+                LabeledContent("API Key") {
+                    RevealableSecretField(
+                        text: $viewModel.aiAPIKey,
+                        prompt: "请输入 API Key",
+                        onCommit: { viewModel.autoSaveNow() }
+                    )
+                }
 
-                TextField("模型名称", text: $viewModel.config.ai.model)
-                    .onChange(of: viewModel.config.ai.model) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: false)
-                    }
+                TextField(
+                    "模型名称",
+                    text: $viewModel.config.ai.model,
+                    prompt: Text(viewModel.config.ai.provider.modelPlaceholder)
+                )
+                .focused($focusedField, equals: .model)
+                .onSubmit {
+                    viewModel.autoSaveNow()
+                }
 
                 HStack {
                     Button("测试连接") {
                         Task {
-                            await viewModel.flushPendingAutoSave()
                             await viewModel.testAIConnection()
                         }
                     }
-                    .disabled(viewModel.isTestingAI || viewModel.config.localOnlyMode)
+                    .buttonStyle(.clerkSecondary)
+                    .disabled(viewModel.isTestingAI || !viewModel.hasCompleteAICredentials)
 
                     if viewModel.isTestingAI {
                         ProgressView().controlSize(.small)
@@ -368,10 +481,26 @@ struct RemoteAISettingsView: View {
                         Text(result)
                             .font(.caption)
                             .foregroundStyle(result.contains("成功") ? .green : .red)
+                    } else if viewModel.isAIConnectionVerified {
+                        Label("当前配置已通过连接验证", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
                     }
                 }
+
+                Toggle("启用 AI 总结", isOn: aiSummaryEnabledBinding)
+                    .disabled(!viewModel.isAIConnectionVerified)
+
+                Text(
+                    viewModel.isAIConnectionVerified
+                        ? (viewModel.isAISummaryEnabled
+                            ? "已启用：转写完成后将调用当前模型生成会议总结；关闭后仅保留本地转写。"
+                            : "已关闭：当前仅使用本地模型转写，不会向远端发送文本。")
+                        : "请填写完整信息并点击「测试连接」验证通过。验证成功后将自动解锁并默认开启 AI 总结。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
-            .disabled(viewModel.config.localOnlyMode)
 
             Section("常用专有名词词表（ASR 纠错参考与保护）") {
                 HStack {
@@ -391,8 +520,9 @@ struct RemoteAISettingsView: View {
                     Button("清空") {
                         glossaryDraft = ""
                         viewModel.config.ai.domainGlossary = []
-                        viewModel.scheduleAutoSave(immediate: true)
+                        viewModel.autoSaveNow()
                     }
+                    .buttonStyle(.clerkSecondary)
                     .controlSize(.small)
                     .disabled(viewModel.config.ai.domainGlossary.isEmpty && glossaryDraft.isEmpty)
                 }
@@ -406,12 +536,12 @@ struct RemoteAISettingsView: View {
                         RoundedRectangle(cornerRadius: 6)
                             .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
                     )
+                    .focused($focusedField, equals: .glossary)
                     .onChange(of: glossaryDraft) { _, newValue in
                         guard hasLoadedGlossary else { return }
                         let parsed = AIConfig.parseDomainGlossary(newValue)
                         if parsed != viewModel.config.ai.domainGlossary {
                             viewModel.config.ai.domainGlossary = parsed
-                            viewModel.scheduleAutoSave(immediate: false)
                         }
                     }
 
@@ -419,7 +549,7 @@ struct RemoteAISettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .disabled(viewModel.config.localOnlyMode)
+            .disabled(!viewModel.isAISummaryEnabled)
 
             Section("会议总结提示词（支持自定义）") {
                 HStack {
@@ -438,8 +568,9 @@ struct RemoteAISettingsView: View {
 
                     Button("恢复默认") {
                         viewModel.config.ai.customSummaryPrompt = nil
-                        viewModel.scheduleAutoSave(immediate: true)
+                        viewModel.autoSaveNow()
                     }
+                    .buttonStyle(.clerkSecondary)
                     .controlSize(.small)
                     .disabled(!isCustom)
                 }
@@ -453,36 +584,49 @@ struct RemoteAISettingsView: View {
                         RoundedRectangle(cornerRadius: 6)
                             .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
                     )
+                    .focused($focusedField, equals: .summaryPrompt)
 
                 Text("阶段 1–3（ASR 纠错、角色判定、段落合并）已改为结构化原语由系统托管以保证稳定与准确；此处仅调整「会议总结（文档 2）」的风格与结构偏好，输出格式协议会自动附加在末尾。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .disabled(viewModel.config.localOnlyMode)
+            .disabled(!viewModel.isAISummaryEnabled)
 
             Section {
-                DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
+                ClerkDisclosureHeader(title: "高级选项", isExpanded: $showAdvanced)
+                if showAdvanced {
                     HStack {
                         Text("长文本分片字符上限")
                         Spacer()
                         TextField("15000", value: $viewModel.config.ai.chunkCharacterLimit, format: .number)
                             .frame(width: 90)
                             .multilineTextAlignment(.trailing)
-                            .onChange(of: viewModel.config.ai.chunkCharacterLimit) { _, _ in
-                                viewModel.scheduleAutoSave(immediate: false)
+                            .focused($focusedField, equals: .chunkLimit)
+                            .onSubmit {
+                                viewModel.autoSaveNow()
                             }
                     }
                 }
-                .disabled(viewModel.config.localOnlyMode)
             }
+            .disabled(!viewModel.isAISummaryEnabled)
         }
         .formStyle(.grouped)
         .onAppear {
             glossaryDraft = viewModel.config.ai.formattedDomainGlossary
             hasLoadedGlossary = true
         }
+        .onChange(of: viewModel.config.ai.domainGlossary) { _, newValue in
+            if AIConfig.parseDomainGlossary(glossaryDraft) != newValue {
+                glossaryDraft = viewModel.config.ai.formattedDomainGlossary
+            }
+        }
+        .onChange(of: focusedField) { oldValue, newValue in
+            if oldValue != nil && oldValue != newValue {
+                viewModel.autoSaveNow()
+            }
+        }
         .onDisappear {
-            Task { await viewModel.flushPendingAutoSave() }
+            Task { await viewModel.flushAutoSave() }
         }
     }
 
@@ -494,15 +638,8 @@ struct RemoteAISettingsView: View {
                 let defaultTrimmed = DefaultAIPrompts.summarySynthesisInstructions
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 viewModel.config.ai.customSummaryPrompt = (trimmed.isEmpty || trimmed == defaultTrimmed) ? nil : newValue
-                viewModel.scheduleAutoSave(immediate: false)
             }
         )
-    }
-
-    private func applyPreset(baseURL: String, model: String) {
-        viewModel.config.ai.baseURL = baseURL
-        viewModel.config.ai.model = model
-        viewModel.scheduleAutoSave(immediate: true)
     }
 }
 
@@ -514,13 +651,32 @@ struct PushSettingsView: View {
     @State private var userLookupQuery = ""
     @State private var copiedPermissions = false
     @State private var showGuide = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case webhookURL
+        case webhookSecret
+        case appID
+        case appSecret
+        case receiveID
+        case folderToken
+    }
+
+    private var botChatPickerBinding: Binding<String> {
+        Binding(
+            get: { viewModel.config.feishu.receiveID },
+            set: { newValue in
+                viewModel.config.feishu.receiveID = newValue
+                viewModel.autoSaveNow()
+            }
+        )
+    }
 
     private var folderTokenBinding: Binding<String> {
         Binding(
             get: { viewModel.config.feishu.rootFolderToken },
             set: { newValue in
                 viewModel.config.feishu.rootFolderToken = FeishuSetupHelper.extractFolderToken(from: newValue)
-                viewModel.scheduleAutoSave(immediate: false)
             }
         )
     }
@@ -530,7 +686,7 @@ struct PushSettingsView: View {
             get: { viewModel.config.isPushProviderEnabled(provider) },
             set: { newValue in
                 viewModel.config.setPushProvider(provider, enabled: newValue)
-                viewModel.scheduleAutoSave(immediate: true)
+                viewModel.autoSaveNow()
             }
         )
     }
@@ -553,8 +709,13 @@ struct PushSettingsView: View {
                 selectedProvider = active
             }
         }
+        .onChange(of: focusedField) { oldValue, newValue in
+            if oldValue != nil && oldValue != newValue {
+                viewModel.autoSaveNow()
+            }
+        }
         .onDisappear {
-            Task { await viewModel.flushPendingAutoSave() }
+            Task { await viewModel.flushAutoSave() }
         }
     }
 
@@ -576,13 +737,9 @@ struct PushSettingsView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(
-                        isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 7)
-                    )
                     .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.clerkSelectableTab(isSelected: isSelected))
             }
 
             Spacer()
@@ -624,7 +781,7 @@ struct PushSettingsView: View {
             }
             .onChange(of: viewModel.config.feishu.mode) { _, _ in
                 viewModel.feishuTestResult = nil
-                viewModel.scheduleAutoSave(immediate: true)
+                viewModel.autoSaveNow()
             }
         }
 
@@ -645,25 +802,27 @@ struct PushSettingsView: View {
                 text: $viewModel.config.feishu.webhookURL,
                 prompt: Text("https://open.feishu.cn/open-apis/bot/v2/hook/...")
             )
-            .onChange(of: viewModel.config.feishu.webhookURL) { _, _ in
-                viewModel.scheduleAutoSave(immediate: false)
+            .focused($focusedField, equals: .webhookURL)
+            .onSubmit {
+                viewModel.autoSaveNow()
             }
 
             SecureField(
                 "签名密钥（可选，仅在飞书开启签名校验时填写）",
                 text: $viewModel.feishuWebhookSecret
             )
-            .onChange(of: viewModel.feishuWebhookSecret) { _, _ in
-                viewModel.scheduleAutoSave(immediate: false)
+            .focused($focusedField, equals: .webhookSecret)
+            .onSubmit {
+                viewModel.autoSaveNow()
             }
 
             HStack {
                 Button("发送测试卡片") {
                     Task {
-                        await viewModel.flushPendingAutoSave()
                         await viewModel.sendTestFeishuCard()
                     }
                 }
+                .buttonStyle(.clerkSecondary)
                 .disabled(viewModel.isTestingFeishu)
 
                 if viewModel.isTestingFeishu {
@@ -688,6 +847,7 @@ struct PushSettingsView: View {
                 Button("打开飞书开放平台") {
                     viewModel.openFeishuOpenPlatform()
                 }
+                .buttonStyle(.clerkSecondary)
 
                 Button(copiedPermissions ? "已复制权限 JSON ✓" : "复制一键导入权限 JSON") {
                     viewModel.copyFeishuPermissionsJSON()
@@ -697,25 +857,28 @@ struct PushSettingsView: View {
                         copiedPermissions = false
                     }
                 }
+                .buttonStyle(.clerkSecondary)
             }
 
             TextField("App ID", text: $viewModel.config.feishu.appID, prompt: Text("cli_xxx"))
-                .onChange(of: viewModel.config.feishu.appID) { _, _ in
-                    viewModel.scheduleAutoSave(immediate: false)
+                .focused($focusedField, equals: .appID)
+                .onSubmit {
+                    viewModel.autoSaveNow()
                 }
 
             SecureField("App Secret", text: $viewModel.feishuAppSecret)
-                .onChange(of: viewModel.feishuAppSecret) { _, _ in
-                    viewModel.scheduleAutoSave(immediate: false)
+                .focused($focusedField, equals: .appSecret)
+                .onSubmit {
+                    viewModel.autoSaveNow()
                 }
 
             HStack {
                 Button("验证凭证") {
                     Task {
-                        await viewModel.flushPendingAutoSave()
                         await viewModel.verifyFeishuCredentials()
                     }
                 }
+                .buttonStyle(.clerkSecondary)
                 .disabled(viewModel.isVerifyingFeishu)
 
                 if viewModel.isVerifyingFeishu {
@@ -734,7 +897,7 @@ struct PushSettingsView: View {
                 Text("群聊 (chat_id)").tag(FeishuReceiveIDType.chatID)
             }
             .onChange(of: viewModel.config.feishu.receiveIDType) { _, _ in
-                viewModel.scheduleAutoSave(immediate: true)
+                viewModel.autoSaveNow()
             }
 
             if viewModel.config.feishu.receiveIDType == .openID {
@@ -743,6 +906,7 @@ struct PushSettingsView: View {
                     Button("自动查找 ID") {
                         Task { await viewModel.lookupFeishuUser(identifier: userLookupQuery) }
                     }
+                    .buttonStyle(.clerkSecondary)
                     .disabled(viewModel.isLookingUpFeishuUser || userLookupQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if viewModel.isLookingUpFeishuUser {
@@ -757,14 +921,16 @@ struct PushSettingsView: View {
                 }
 
                 TextField("接收人 open_id（自动填入，也可手填）", text: $viewModel.config.feishu.receiveID, prompt: Text("ou_xxx"))
-                    .onChange(of: viewModel.config.feishu.receiveID) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: false)
+                    .focused($focusedField, equals: .receiveID)
+                    .onSubmit {
+                        viewModel.autoSaveNow()
                     }
             } else {
                 HStack {
                     Button("拉取机器人所在群聊") {
                         Task { await viewModel.loadFeishuBotChats() }
                     }
+                    .buttonStyle(.clerkSecondary)
                     .disabled(viewModel.isLoadingFeishuChats)
 
                     if viewModel.isLoadingFeishuChats {
@@ -783,19 +949,17 @@ struct PushSettingsView: View {
                 }
 
                 if !viewModel.feishuBotChats.isEmpty {
-                    Picker("选择目标群聊", selection: $viewModel.config.feishu.receiveID) {
+                    Picker("选择目标群聊", selection: botChatPickerBinding) {
                         ForEach(viewModel.feishuBotChats) { chat in
                             Text(chat.name).tag(chat.id)
                         }
                     }
-                    .onChange(of: viewModel.config.feishu.receiveID) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: true)
-                    }
                 }
 
                 TextField("群聊 chat_id（自动填入，也可手填）", text: $viewModel.config.feishu.receiveID, prompt: Text("oc_xxx"))
-                    .onChange(of: viewModel.config.feishu.receiveID) { _, _ in
-                        viewModel.scheduleAutoSave(immediate: false)
+                    .focused($focusedField, equals: .receiveID)
+                    .onSubmit {
+                        viewModel.autoSaveNow()
                     }
             }
         }
@@ -806,12 +970,13 @@ struct PushSettingsView: View {
                     Button("一键创建「书记员归档」目录并授权给我") {
                         Task { await viewModel.autoSetupFeishuArchiveFolder() }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.clerkPrimary)
                     .disabled(viewModel.isSettingUpFeishuFolder)
                 } else {
                     Button("一键创建「书记员归档」目录并授权给我") {
                         Task { await viewModel.autoSetupFeishuArchiveFolder() }
                     }
+                    .buttonStyle(.clerkSecondary)
                     .disabled(viewModel.isSettingUpFeishuFolder)
                 }
 
@@ -829,7 +994,7 @@ struct PushSettingsView: View {
                         Button("在飞书中打开目录") {
                             viewModel.openFeishuDoc(urlString: folderURL)
                         }
-                        .buttonStyle(.link)
+                        .buttonStyle(.clerkLink)
                         .font(.caption)
                     }
                 }
@@ -840,16 +1005,20 @@ struct PushSettingsView: View {
                 text: folderTokenBinding,
                 prompt: Text("https://xxx.feishu.cn/drive/folder/fldcnXXXX")
             )
+            .focused($focusedField, equals: .folderToken)
+            .onSubmit {
+                viewModel.autoSaveNow()
+            }
         }
 
         Section("4. 发送测试") {
             HStack {
                 Button("发送测试卡片") {
                     Task {
-                        await viewModel.flushPendingAutoSave()
                         await viewModel.sendTestFeishuCard()
                     }
                 }
+                .buttonStyle(.clerkSecondary)
                 .disabled(viewModel.isTestingFeishu)
 
                 if viewModel.isTestingFeishu {
@@ -861,7 +1030,8 @@ struct PushSettingsView: View {
                 }
             }
 
-            DisclosureGroup("简明建应用步骤（首次约 2 分钟）", isExpanded: $showGuide) {
+            ClerkDisclosureHeader(title: "简明建应用步骤（首次约 2 分钟）", isExpanded: $showGuide)
+            if showGuide {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("1. 点击「打开飞书开放平台」创建企业自建应用，并开启「机器人」能力，复制 App ID 与 App Secret 填入上方。")
                     Text("2. 点击上方「复制一键导入权限 JSON」，在飞书后台「权限管理 → 批量导入权限」粘贴并发布应用。")

@@ -37,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        Task { await viewModel.flushAutoSave() }
         hideMainWindow()
         return false
     }
@@ -48,6 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
            window.isVisible,
            NSApp.isActive,
            !window.isMiniaturized {
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            Task { await viewModel.flushAutoSave() }
             hideMainWindow()
         } else {
             showMainWindow()
@@ -75,14 +79,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func openSettingsInMainWindow() {
         if !viewModel.needsOnboarding {
+            NSApp.keyWindow?.makeFirstResponder(nil)
             viewModel.selectedSection = .general
         }
         showMainWindow()
     }
 
-    func quitApp() {
+    func saveCurrentSettings() {
+        NSApp.keyWindow?.makeFirstResponder(nil)
         Task {
-            await viewModel.flushPendingAutoSave()
+            await viewModel.flushAutoSave()
+        }
+    }
+
+    func quitApp() {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        Task {
+            await viewModel.flushAutoSave()
             await viewModel.shutdown()
             NSApp.terminate(nil)
         }

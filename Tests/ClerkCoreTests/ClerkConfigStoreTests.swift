@@ -263,4 +263,74 @@ struct ClerkConfigStoreTests {
         let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
         #expect(perms == 0o600)
     }
+
+    @Test("AIProviderPreset inference, empty default model, and legacy decoding without provider key")
+    func aiProviderPresetInferenceAndDefaults() throws {
+        let defaultAI = AIConfig()
+        #expect(defaultAI.provider == .openAI)
+        #expect(defaultAI.baseURL == "https://api.openai.com/v1")
+        #expect(defaultAI.model == "")
+
+        #expect(AIProviderPreset.infer(fromBaseURL: "https://api.openai.com/v1/") == .openAI)
+        #expect(AIProviderPreset.infer(fromBaseURL: "https://api.deepseek.com") == .deepSeek)
+        #expect(AIProviderPreset.infer(fromBaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1") == .dashScope)
+        #expect(AIProviderPreset.infer(fromBaseURL: "https://ark.cn-beijing.volces.com/api/v3") == .volcengine)
+        #expect(AIProviderPreset.infer(fromBaseURL: "https://proxy.example.com/v1") == .custom)
+
+        let legacyDeepSeekJSON = """
+        {
+          "baseURL": "https://api.deepseek.com",
+          "model": "deepseek-chat"
+        }
+        """
+        let deepSeek = try JSONDecoder().decode(AIConfig.self, from: Data(legacyDeepSeekJSON.utf8))
+        #expect(deepSeek.provider == .deepSeek)
+        #expect(deepSeek.model == "deepseek-chat")
+
+        let legacyCustomJSON = """
+        {
+          "baseURL": "https://my-gateway.internal/v1",
+          "model": "custom-model"
+        }
+        """
+        let custom = try JSONDecoder().decode(AIConfig.self, from: Data(legacyCustomJSON.utf8))
+        #expect(custom.provider == .custom)
+        #expect(custom.model == "custom-model")
+        #expect(custom.profile(for: .custom).isConnectionVerified == true)
+    }
+
+    @Test("AI provider profiles persist independently across switches and JSON round-trip")
+    func aiProviderProfilesSwitchAndRoundTrip() throws {
+        var ai = AIConfig(provider: .deepSeek, model: "deepseek-chat")
+        ai.syncCurrentProviderProfile(isVerified: true)
+
+        ai.switchProvider(to: .dashScope, currentProviderVerified: true)
+        #expect(ai.provider == .dashScope)
+        #expect(ai.baseURL == "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        #expect(ai.model == "")
+        #expect(ai.profile(for: .dashScope).isConnectionVerified == false)
+
+        ai.switchProvider(to: .custom, currentProviderVerified: false)
+        ai.baseURL = "https://proxy.example.com/v1"
+        ai.model = "my-custom-model"
+        ai.syncCurrentProviderProfile(isVerified: false)
+
+        ai.switchProvider(to: .deepSeek, currentProviderVerified: false)
+        #expect(ai.provider == .deepSeek)
+        #expect(ai.baseURL == "https://api.deepseek.com/v1")
+        #expect(ai.model == "deepseek-chat")
+        #expect(ai.profile(for: .deepSeek).isConnectionVerified == true)
+
+        let data = try JSONEncoder().encode(ai)
+        var decoded = try JSONDecoder().decode(AIConfig.self, from: data)
+        #expect(decoded.profile(for: .deepSeek).model == "deepseek-chat")
+        #expect(decoded.profile(for: .deepSeek).isConnectionVerified == true)
+        #expect(decoded.profile(for: .custom).baseURL == "https://proxy.example.com/v1")
+        #expect(decoded.profile(for: .custom).model == "my-custom-model")
+        #expect(decoded.profile(for: .custom).isConnectionVerified == false)
+
+        decoded.switchProvider(to: .custom, currentProviderVerified: true)
+        #expect(decoded.baseURL == "https://proxy.example.com/v1")
+        #expect(decoded.model == "my-custom-model")
+    }
 }

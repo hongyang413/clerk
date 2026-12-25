@@ -10,6 +10,12 @@ struct ClerkApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .saveItem) {
+                Button("保存设置") {
+                    appDelegate.saveCurrentSettings()
+                }
+                .keyboardShortcut("s", modifiers: .command)
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("设置...") {
                     appDelegate.openSettingsInMainWindow()

@@ -197,21 +197,18 @@ struct RecordingsView: View {
             TextField("搜索录音标题或路径…", text: $searchText)
                 .textFieldStyle(.roundedBorder)
 
-            Picker("状态", selection: $filter) {
-                ForEach(RecordingFilter.allCases) { item in
-                    Text(item.rawValue).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 260)
+            ClerkSegmentedControl(
+                selection: $filter,
+                options: RecordingFilter.allCases,
+                title: \.rawValue
+            )
 
             Button {
                 isBatchMode.toggle()
             } label: {
                 Label(isBatchMode ? "完成" : "批量", systemImage: isBatchMode ? "checkmark.circle.fill" : "checklist")
             }
-            .buttonStyle(.bordered)
-            .tint(isBatchMode ? .accentColor : nil)
+            .buttonStyle(.clerkSecondary(isActive: isBatchMode))
             .disabled(selectableIDsInCurrentFilter.isEmpty && !isBatchMode)
             .help(isBatchMode ? "退出批量操作" : "批量选择并删除录音")
 
@@ -220,6 +217,7 @@ struct RecordingsView: View {
             } label: {
                 Image(systemName: "folder")
             }
+            .buttonStyle(.clerkSecondary(isIconOnly: true))
             .help("打开本地 Markdown 归档目录")
 
             Button {
@@ -231,6 +229,7 @@ struct RecordingsView: View {
                     Image(systemName: "arrow.clockwise")
                 }
             }
+            .buttonStyle(.clerkSecondary(isIconOnly: true))
             .disabled(viewModel.isRescanning)
             .help("扫描语音备忘录并刷新列表")
         }
@@ -251,6 +250,7 @@ struct RecordingsView: View {
                     selectedRecordIDs.formUnion(allSelectable)
                 }
             }
+            .buttonStyle(.clerkSecondary)
             .controlSize(.small)
             .disabled(allSelectable.isEmpty)
 
@@ -270,14 +270,14 @@ struct RecordingsView: View {
                     singleTitle: nil
                 )
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
+            .buttonStyle(.clerkPrimary)
             .controlSize(.small)
             .disabled(selectedCount == 0)
 
             Button("完成") {
                 isBatchMode = false
             }
+            .buttonStyle(.clerkSecondary)
             .controlSize(.small)
         }
         .padding(.horizontal, 16)
@@ -297,6 +297,7 @@ struct RecordingsView: View {
             Button("重新拉取") {
                 Task { await viewModel.restoreHiddenAndRescan() }
             }
+            .buttonStyle(.clerkSecondary)
             .controlSize(.small)
             .disabled(viewModel.isRescanning)
         }
@@ -329,12 +330,13 @@ struct RecordingsView: View {
                 Button("打开语音备忘录") {
                     viewModel.openVoiceMemosApp()
                 }
+                .buttonStyle(.clerkSecondary)
                 .controlSize(.small)
 
                 Button("重新扫描") {
                     Task { await viewModel.manualRescan() }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkPrimary)
                 .controlSize(.small)
                 .disabled(viewModel.isRescanning)
             }
@@ -372,11 +374,12 @@ struct RecordingsView: View {
                     Button("查看原始录音（\(viewModel.allRecordings.count) 条）") {
                         filter = .raw
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.clerkPrimary)
                 }
                 Button("立即扫描") {
                     Task { await viewModel.manualRescan() }
                 }
+                .buttonStyle(.clerkSecondary)
             }
         } else if filter == .raw && queryEmpty {
             ContentUnavailableView {
@@ -392,11 +395,12 @@ struct RecordingsView: View {
                     Button("重新拉取（\(viewModel.hiddenRecordingCount) 条已隐藏）") {
                         Task { await viewModel.restoreHiddenAndRescan() }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.clerkPrimary)
                 }
                 Button("立即扫描") {
                     Task { await viewModel.manualRescan() }
                 }
+                .buttonStyle(.clerkSecondary)
             }
         } else if filter == .failed && queryEmpty {
             ContentUnavailableView(
@@ -514,18 +518,10 @@ struct RecordingsView: View {
             }
         }
         .padding(12)
-        .background(
-            (isSelected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.035)),
-            in: RoundedRectangle(cornerRadius: 10)
+        .clerkSelectableCard(
+            isInteractive: isBatchMode && !isRunning,
+            isSelected: isSelected
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(
-                    isSelected ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.06),
-                    lineWidth: isSelected ? 1.5 : 1
-                )
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10))
         .onTapGesture {
             guard isBatchMode, !isRunning else { return }
             if selectedRecordIDs.contains(record.id) {
@@ -576,13 +572,13 @@ struct RecordingsView: View {
                         expandedErrorIDs.insert(recordID)
                     }
                 }
-                .buttonStyle(.link)
+                .buttonStyle(.clerkLink)
                 .font(.caption2)
 
                 Button("复制") {
                     viewModel.copyToClipboard(message)
                 }
-                .buttonStyle(.link)
+                .buttonStyle(.clerkLink)
                 .font(.caption2)
             }
         }
@@ -600,6 +596,7 @@ struct RecordingsView: View {
     ) -> some View {
         let workspaceURL = viewModel.workspaceDirectoryURL(for: record)
         let dialoguePath = viewModel.dialogueMarkdownPath(for: record)
+        let summaryPath = viewModel.summaryMarkdownPath(for: record)
         let deleteHelp = filter == .raw ? "彻底隐藏并删除产物" : "删除"
 
         HStack(spacing: 6) {
@@ -607,42 +604,43 @@ struct RecordingsView: View {
                 Text("处理中…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if record.status == .done {
+            } else if record.status == .failed || hasFailedDelivery {
                 if let dialoguePath {
                     Button("查看对话") {
                         viewModel.openLocalMarkdown(path: dialoguePath)
                     }
+                    .buttonStyle(.clerkSecondary)
                     .controlSize(.small)
                 }
 
-                if let mdPath = record.localMarkdownPath {
-                    if pushDocURL == nil {
-                        Button("查看总结") {
-                            viewModel.openLocalMarkdown(path: mdPath)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    } else {
-                        Button("查看总结") {
-                            viewModel.openLocalMarkdown(path: mdPath)
-                        }
-                        .controlSize(.small)
+                if let summaryPath {
+                    Button("查看总结") {
+                        viewModel.openLocalMarkdown(path: summaryPath)
                     }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.small)
                 }
 
                 if let pushDocURL {
                     Button("查看推送文档") {
                         viewModel.openFeishuDoc(urlString: pushDocURL)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.clerkSecondary)
                     .controlSize(.small)
                 }
+
+                Button("重试") {
+                    Task { await viewModel.retryFailedDeliveries(recordingID: record.id) }
+                }
+                .buttonStyle(.clerkPrimary)
+                .controlSize(.small)
 
                 Button {
                     pendingReprocessRecord = record
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                 }
+                .buttonStyle(.clerkSecondary(isIconOnly: true))
                 .controlSize(.small)
                 .help("重新处理")
 
@@ -652,6 +650,7 @@ struct RecordingsView: View {
                     } label: {
                         Image(systemName: "folder")
                     }
+                    .buttonStyle(.clerkSecondary(isIconOnly: true))
                     .controlSize(.small)
                     .help("查看工作目录")
                 }
@@ -664,37 +663,59 @@ struct RecordingsView: View {
                     )
                 } label: {
                     Image(systemName: "trash")
-                        .foregroundStyle(.red)
                 }
+                .buttonStyle(.clerkSecondary(isIconOnly: true, isDestructive: true))
                 .controlSize(.small)
                 .help(deleteHelp)
-            } else if record.status == .failed || hasFailedDelivery {
+            } else if record.status == .done {
                 if let dialoguePath {
-                    Button("查看对话") {
-                        viewModel.openLocalMarkdown(path: dialoguePath)
+                    if summaryPath == nil && pushDocURL == nil {
+                        Button("查看对话") {
+                            viewModel.openLocalMarkdown(path: dialoguePath)
+                        }
+                        .buttonStyle(.clerkPrimary)
+                        .controlSize(.small)
+                    } else {
+                        Button("查看对话") {
+                            viewModel.openLocalMarkdown(path: dialoguePath)
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
 
-                if let mdPath = record.localMarkdownPath {
-                    Button("查看总结") {
-                        viewModel.openLocalMarkdown(path: mdPath)
+                if let summaryPath {
+                    if pushDocURL == nil {
+                        Button("查看总结") {
+                            viewModel.openLocalMarkdown(path: summaryPath)
+                        }
+                        .buttonStyle(.clerkPrimary)
+                        .controlSize(.small)
+                    } else {
+                        Button("查看总结") {
+                            viewModel.openLocalMarkdown(path: summaryPath)
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
 
                 if let pushDocURL {
                     Button("查看推送文档") {
                         viewModel.openFeishuDoc(urlString: pushDocURL)
                     }
+                    .buttonStyle(.clerkPrimary)
                     .controlSize(.small)
                 }
 
-                Button("重试") {
-                    Task { await viewModel.retryFailedDeliveries(recordingID: record.id) }
+                Button {
+                    pendingReprocessRecord = record
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkSecondary(isIconOnly: true))
                 .controlSize(.small)
+                .help("重新处理")
 
                 if workspaceURL != nil {
                     Button {
@@ -702,6 +723,7 @@ struct RecordingsView: View {
                     } label: {
                         Image(systemName: "folder")
                     }
+                    .buttonStyle(.clerkSecondary(isIconOnly: true))
                     .controlSize(.small)
                     .help("查看工作目录")
                 }
@@ -714,15 +736,15 @@ struct RecordingsView: View {
                     )
                 } label: {
                     Image(systemName: "trash")
-                        .foregroundStyle(.red)
                 }
+                .buttonStyle(.clerkSecondary(isIconOnly: true, isDestructive: true))
                 .controlSize(.small)
                 .help(deleteHelp)
             } else {
                 Button("转写处理") {
                     Task { await viewModel.reprocessRecording(id: record.id) }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkPrimary)
                 .controlSize(.small)
 
                 if workspaceURL != nil {
@@ -731,6 +753,7 @@ struct RecordingsView: View {
                     } label: {
                         Image(systemName: "folder")
                     }
+                    .buttonStyle(.clerkSecondary(isIconOnly: true))
                     .controlSize(.small)
                     .help("查看工作目录")
                 }
@@ -743,8 +766,8 @@ struct RecordingsView: View {
                     )
                 } label: {
                     Image(systemName: "trash")
-                        .foregroundStyle(.red)
                 }
+                .buttonStyle(.clerkSecondary(isIconOnly: true, isDestructive: true))
                 .controlSize(.small)
                 .help(deleteHelp)
             }

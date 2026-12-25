@@ -199,6 +199,7 @@ public struct MeetingArtifact: Codable, Sendable, Equatable {
     public let correctionNotes: String?
     public let cleanedTranscript: [SpeakerSegment]
     public let rawTranscript: [SpeakerSegment]
+    public let hasAISummary: Bool
 
     enum CodingKeys: String, CodingKey {
         case recordingID
@@ -217,6 +218,7 @@ public struct MeetingArtifact: Codable, Sendable, Equatable {
         case correctionNotes
         case cleanedTranscript
         case rawTranscript
+        case hasAISummary
     }
 
     public init(
@@ -235,7 +237,8 @@ public struct MeetingArtifact: Codable, Sendable, Equatable {
         summaryDiscussionMarkdown: String? = nil,
         correctionNotes: String? = nil,
         cleanedTranscript: [SpeakerSegment],
-        rawTranscript: [SpeakerSegment]
+        rawTranscript: [SpeakerSegment],
+        hasAISummary: Bool = true
     ) {
         self.recordingID = recordingID
         self.title = title
@@ -253,6 +256,7 @@ public struct MeetingArtifact: Codable, Sendable, Equatable {
         self.correctionNotes = correctionNotes
         self.cleanedTranscript = cleanedTranscript
         self.rawTranscript = rawTranscript
+        self.hasAISummary = hasAISummary
     }
 
     public init(from decoder: Decoder) throws {
@@ -273,6 +277,8 @@ public struct MeetingArtifact: Codable, Sendable, Equatable {
         self.correctionNotes = try container.decodeIfPresent(String.self, forKey: .correctionNotes)
         self.cleanedTranscript = try container.decodeIfPresent([SpeakerSegment].self, forKey: .cleanedTranscript) ?? []
         self.rawTranscript = try container.decodeIfPresent([SpeakerSegment].self, forKey: .rawTranscript) ?? []
+        let decodedHasAISummary = try container.decodeIfPresent(Bool.self, forKey: .hasAISummary)
+        self.hasAISummary = decodedHasAISummary ?? !self.summary.hasPrefix("仅本地转写模式")
     }
 }
 

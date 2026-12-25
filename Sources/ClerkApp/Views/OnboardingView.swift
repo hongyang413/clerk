@@ -162,12 +162,8 @@ struct OnboardingView: View {
                     }
                     .padding(.vertical, 6)
                     .padding(.horizontal, 10)
-                    .background(
-                        isCurrent ? Color.accentColor.opacity(0.1) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 8)
-                    )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.clerkSelectableTab(isSelected: isCurrent))
                 .disabled(!canNavigate(to: step))
 
                 if step != .optionalSetup {
@@ -228,11 +224,12 @@ struct OnboardingView: View {
                 Button("打开系统设置") {
                     viewModel.openFullDiskAccessSettings()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkPrimary)
 
                 Button("立即检查") {
                     Task { await viewModel.refreshPermissions() }
                 }
+                .buttonStyle(.clerkSecondary)
 
                 Spacer()
 
@@ -268,6 +265,7 @@ struct OnboardingView: View {
                         Button("手动重试建立水位线") {
                             Task { await viewModel.initializeBaselineIfNeeded() }
                         }
+                        .buttonStyle(.clerkSecondary)
                         .controlSize(.small)
                     }
                 }
@@ -323,12 +321,13 @@ struct OnboardingView: View {
                 Button("一键下载缺失模型") {
                     Task { await viewModel.downloadAllMissingModels() }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkPrimary)
                 .disabled(viewModel.areUserManagedModelsReady || viewModel.isDownloadingModels)
 
                 Button("刷新状态") {
                     Task { await viewModel.refreshModelStatus() }
                 }
+                .buttonStyle(.clerkSecondary)
 
                 Spacer()
 
@@ -358,44 +357,49 @@ struct OnboardingView: View {
             }
 
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("远端 AI 接口（OpenAI 兼容）")
-                        .font(.subheadline.bold())
-                    Spacer()
-                    Menu("填入常用预设") {
-                        Button("OpenAI") {
-                            viewModel.config.ai.baseURL = "https://api.openai.com/v1"
-                            viewModel.config.ai.model = "gpt-4o-mini"
-                            viewModel.config.localOnlyMode = false
-                        }
-                        Button("DeepSeek") {
-                            viewModel.config.ai.baseURL = "https://api.deepseek.com/v1"
-                            viewModel.config.ai.model = "deepseek-chat"
-                            viewModel.config.localOnlyMode = false
-                        }
-                        Button("通义千问 (DashScope)") {
-                            viewModel.config.ai.baseURL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-                            viewModel.config.ai.model = "qwen-plus"
-                            viewModel.config.localOnlyMode = false
-                        }
-                    }
-                    .controlSize(.small)
-                }
+                Text("AI 模型配置（可选）")
+                    .font(.subheadline.bold())
 
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                     GridRow {
+                        Text("模型服务商").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { viewModel.config.ai.provider },
+                                set: { viewModel.selectAIProvider($0) }
+                            )
+                        ) {
+                            ForEach(AIProviderPreset.allCases) { preset in
+                                Text(preset.displayName).tag(preset)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    GridRow {
                         Text("Base URL").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
-                        TextField("https://api.openai.com/v1", text: $viewModel.config.ai.baseURL)
-                            .textFieldStyle(.roundedBorder)
+                        if let fixedURL = viewModel.config.ai.provider.fixedBaseURL {
+                            Text(fixedURL)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            TextField("https://your-endpoint.example.com/v1", text: $viewModel.config.ai.baseURL)
+                                .textFieldStyle(.roundedBorder)
+                        }
                     }
                     GridRow {
                         Text("API Key").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
-                        SecureField("sk-...", text: $viewModel.aiAPIKey)
-                            .textFieldStyle(.roundedBorder)
+                        RevealableSecretField(
+                            text: $viewModel.aiAPIKey,
+                            prompt: "请输入 API Key",
+                            roundedBorder: true
+                        )
                     }
                     GridRow {
                         Text("模型名称").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
-                        TextField("gpt-4o-mini", text: $viewModel.config.ai.model)
+                        TextField(viewModel.config.ai.provider.modelPlaceholder, text: $viewModel.config.ai.model)
                             .textFieldStyle(.roundedBorder)
                     }
                 }
@@ -403,12 +407,11 @@ struct OnboardingView: View {
                 HStack {
                     Button("测试连接") {
                         Task {
-                            viewModel.config.localOnlyMode = false
-                            await viewModel.saveConfig()
                             await viewModel.testAIConnection()
                         }
                     }
-                    .disabled(viewModel.isTestingAI)
+                    .buttonStyle(.clerkSecondary)
+                    .disabled(viewModel.isTestingAI || !viewModel.hasCompleteAICredentials)
 
                     if viewModel.isTestingAI {
                         ProgressView().controlSize(.small)
@@ -416,14 +419,42 @@ struct OnboardingView: View {
                         Text(result)
                             .font(.caption)
                             .foregroundStyle(result.contains("成功") ? .green : .red)
+                    } else if viewModel.isAIConnectionVerified {
+                        Label("当前配置已通过连接验证", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
                     }
                 }
+
+                Toggle(
+                    "启用 AI 总结",
+                    isOn: Binding(
+                        get: { viewModel.isAISummaryEnabled },
+                        set: { isEnabled in
+                            guard viewModel.isAIConnectionVerified else { return }
+                            viewModel.config.localOnlyMode = !isEnabled
+                        }
+                    )
+                )
+                .disabled(!viewModel.isAIConnectionVerified)
+
+                Text(
+                    viewModel.isAIConnectionVerified
+                        ? (viewModel.isAISummaryEnabled
+                            ? "已启用 AI 总结；如只需本地转写可手动关闭。"
+                            : "已关闭 AI 总结，当前仅本地转写。")
+                        : "填写完整信息并点击「测试连接」验证通过后，将自动解锁并默认开启 AI 总结。"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
             .padding(14)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
 
-            DisclosureGroup("配置飞书通知与云文档归档（可选）", isExpanded: $showFeishuSetup) {
-                VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 0) {
+                ClerkDisclosureHeader(title: "配置飞书通知与云文档归档（可选）", isExpanded: $showFeishuSetup)
+                if showFeishuSetup {
+                    VStack(alignment: .leading, spacing: 10) {
                     Toggle(
                         "启用飞书推送",
                         isOn: Binding(
@@ -458,11 +489,13 @@ struct OnboardingView: View {
                                 Button("打开飞书开放平台") {
                                     viewModel.openFeishuOpenPlatform()
                                 }
+                                .buttonStyle(.clerkSecondary)
                                 .controlSize(.small)
 
                                 Button("复制权限 JSON") {
                                     viewModel.copyFeishuPermissionsJSON()
                                 }
+                                .buttonStyle(.clerkSecondary)
                                 .controlSize(.small)
                             }
 
@@ -490,10 +523,10 @@ struct OnboardingView: View {
                         HStack {
                             Button("发送测试卡片") {
                                 Task {
-                                    await viewModel.saveConfig()
                                     await viewModel.sendTestFeishuCard()
                                 }
                             }
+                            .buttonStyle(.clerkSecondary)
                             .disabled(viewModel.isTestingFeishu || !viewModel.config.feishu.enabled)
 
                             if viewModel.isTestingFeishu {
@@ -506,7 +539,8 @@ struct OnboardingView: View {
                         }
                     }
                 }
-                .padding(.top, 8)
+                    .padding(.top, 8)
+                }
             }
             .padding(14)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
@@ -523,6 +557,7 @@ struct OnboardingView: View {
                         currentStep = prev
                     }
                 }
+                .buttonStyle(.clerkSecondary)
             }
 
             Spacer()
@@ -537,7 +572,7 @@ struct OnboardingView: View {
                 Button("下一步") {
                     currentStep = .models
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkPrimary)
                 .disabled(!canAdvanceFromPermission)
 
             case .models:
@@ -549,21 +584,19 @@ struct OnboardingView: View {
                 Button("下一步") {
                     currentStep = .optionalSetup
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkPrimary)
                 .disabled(!canAdvanceFromModels)
 
             case .optionalSetup:
                 Button("暂不配置，仅本地模式进入") {
                     Task { await viewModel.completeOnboarding(localOnly: true) }
                 }
+                .buttonStyle(.clerkSecondary)
 
                 Button("完成并开始使用") {
-                    if !viewModel.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        viewModel.config.localOnlyMode = false
-                    }
-                    Task { await viewModel.completeOnboarding(localOnly: false) }
+                    Task { await viewModel.completeOnboarding(localOnly: !viewModel.isAISummaryEnabled) }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.clerkPrimary)
             }
         }
         .padding(.horizontal, 24)

@@ -23,14 +23,28 @@ public enum SecretStoreError: Error, LocalizedError, Sendable {
 }
 
 public actor FileSecretStore: SecretStore {
+    private static let currentKeyPrefix = "io.github.hongyang413.clerk.secretstore.v1:"
+    private static let legacyKeyPrefixes = ["com.clerk.secretstore.v1:"]
+
     private let fileURL: URL
     private let key: SymmetricKey
+    private let legacyKeys: [SymmetricKey]
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init(fileURL: URL = ClerkPaths.defaultSecretsURL, masterKey: SymmetricKey? = nil) {
+    public init(
+        fileURL: URL = ClerkPaths.defaultSecretsURL,
+        masterKey: SymmetricKey? = nil,
+        legacyMasterKeys: [SymmetricKey]? = nil
+    ) {
         self.fileURL = fileURL
-        self.key = masterKey ?? Self.deriveLocalMasterKey()
+        if let masterKey {
+            self.key = masterKey
+            self.legacyKeys = legacyMasterKeys ?? []
+        } else {
+            self.key = Self.deriveLocalMasterKey(prefix: Self.currentKeyPrefix)
+            self.legacyKeys = legacyMasterKeys ?? Self.legacyKeyPrefixes.map { Self.deriveLocalMasterKey(prefix: $0) }
+        }
     }
 
     public func get(_ key: String) async throws -> String? {
@@ -39,13 +53,24 @@ public actor FileSecretStore: SecretStore {
     }
 
     public func set(_ value: String, for key: String) async throws {
-        var store = try loadStore()
+        var store: [String: String]
+        do {
+            store = try loadStore()
+        } catch SecretStoreError.decryptionFailed {
+            store = [:]
+        }
         store[key] = value
         try saveStore(store)
     }
 
     public func delete(_ key: String) async throws {
-        var store = try loadStore()
+        var store: [String: String]
+        do {
+            store = try loadStore()
+        } catch SecretStoreError.decryptionFailed {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
         store.removeValue(forKey: key)
         try saveStore(store)
     }
@@ -63,12 +88,25 @@ public actor FileSecretStore: SecretStore {
         guard !encryptedData.isEmpty else {
             return [:]
         }
+        if let decoded = tryDecrypt(encryptedData, using: key) {
+            return decoded
+        }
+        for legacyKey in legacyKeys {
+            if let decoded = tryDecrypt(encryptedData, using: legacyKey) {
+                try? saveStore(decoded)
+                return decoded
+            }
+        }
+        throw SecretStoreError.decryptionFailed
+    }
+
+    private func tryDecrypt(_ encryptedData: Data, using candidateKey: SymmetricKey) -> [String: String]? {
         do {
             let sealedBox = try AES.GCM.SealedBox(combined: encryptedData)
-            let decrypted = try AES.GCM.open(sealedBox, using: key)
+            let decrypted = try AES.GCM.open(sealedBox, using: candidateKey)
             return try decoder.decode([String: String].self, from: decrypted)
         } catch {
-            throw SecretStoreError.decryptionFailed
+            return nil
         }
     }
 
@@ -90,6 +128,10 @@ public actor FileSecretStore: SecretStore {
     }
 
     public static func deriveLocalMasterKey() -> SymmetricKey {
+        deriveLocalMasterKey(prefix: currentKeyPrefix)
+    }
+
+    public static func deriveLocalMasterKey(prefix: String) -> SymmetricKey {
         var uuid = uuid_t(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         var timeout = timespec(tv_sec: 1, tv_nsec: 0)
         let result = withUnsafeMutablePointer(to: &uuid) { ptr -> Int32 in
@@ -98,7 +140,7 @@ public actor FileSecretStore: SecretStore {
             }
         }
 
-        var material = Data("io.github.hongyang413.clerk.secretstore.v1:".utf8)
+        var material = Data(prefix.utf8)
         if result == 0 {
             withUnsafeBytes(of: uuid) { material.append(contentsOf: $0) }
         } else {
