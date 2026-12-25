@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+dist/
+Vendor/mlx-audio-swift/
+Resources/BundledModels/
+.DS_Store
+*.xcodeproj

@@ -1,0 +1,266 @@
+import Foundation
+import Testing
+@testable import ClerkCore
+
+@Suite("ClerkConfigStore Tests")
+struct ClerkConfigStoreTests {
+    @Test("Default config and save/load round-trip")
+    func roundTrip() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-config-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configURL = tempDir.appendingPathComponent("config.json")
+        let store = ClerkConfigStore(fileURL: configURL)
+
+        let initial = try await store.load()
+        #expect(initial.shortRecordingDiarizationThresholdSeconds == 15.0)
+        #expect(initial.powerMode == .powerSavingWakeRescan)
+        #expect(initial.workerMemoryMode == .lazyIdleExit(timeoutSeconds: 600))
+        #expect(initial.localOnlyMode == false)
+
+        var updated = initial
+        updated.powerMode = .realtimeAlwaysOn
+        updated.workerMemoryMode = .alwaysResident
+        updated.localOnlyMode = true
+        updated.ai.baseURL = "https://custom.example.com/v1"
+        updated.ai.model = "gpt-4.1"
+        updated.setPushProvider(.feishu, enabled: true)
+        updated.feishu.appID = "cli_123"
+        updated.feishu.receiveID = "ou_456"
+        updated.feishu.receiveIDType = .openID
+        updated.externalWorkerSocketPath = "/tmp/ext-worker.sock"
+
+        try await store.save(updated)
+        let loaded = try await store.load()
+        #expect(loaded == updated)
+        #expect(loaded.effectiveWorkerSocketPath == "/tmp/ext-worker.sock")
+    }
+
+    @Test("Backward-compatible ClerkConfig decoding without modelMirror keys")
+    func backwardCompatibleDecoding() throws {
+        let legacyJSON = """
+        {
+          "localOnlyMode": true,
+          "asrModel": "qwen3-asr-0.6b-8bit",
+          "ai": {
+            "baseURL": "https://api.deepseek.com",
+            "model": "deepseek-chat",
+            "chunkCharacterLimit": 8000
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(ClerkConfig.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.localOnlyMode == true)
+        #expect(decoded.asrModel == "qwen3-asr-0.6b-8bit")
+        #expect(decoded.modelMirror == .modelScope)
+        #expect(decoded.customModelMirrorURL == "")
+        #expect(decoded.diarizationEnabled == true)
+        #expect(decoded.shortRecordingDiarizationThresholdSeconds == 15.0)
+        #expect(decoded.debugModeEnabled == false)
+        #expect(decoded.ai.customDialoguePrompt == nil)
+        #expect(decoded.ai.customSummaryPrompt == nil)
+        #expect(decoded.ai.domainGlossary.isEmpty)
+        #expect(decoded.ai.isUsingCustomDialoguePrompt == false)
+        #expect(decoded.ai.effectiveDialoguePrompt == DefaultAIPrompts.dialogueOrganizationInstructions)
+        #expect(decoded.ai.effectiveSummaryPrompt == DefaultAIPrompts.summarySynthesisInstructions)
+    }
+
+    @Test("AIConfig domainGlossary parsing, deduplication, and round-trip")
+    func domainGlossaryParsingAndRoundTrip() throws {
+        let parsed = AIConfig.parseDomainGlossary("星云平台，数据总线、星云平台\n网关, 引擎; 张三；  ")
+        #expect(parsed == ["星云平台", "数据总线", "网关", "引擎", "张三"])
+
+        var config = ClerkConfig()
+        config.ai.domainGlossary = parsed
+        #expect(config.ai.formattedDomainGlossary == "星云平台、数据总线、网关、引擎、张三")
+
+        let data = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(ClerkConfig.self, from: data)
+        #expect(decoded.ai.domainGlossary == parsed)
+    }
+
+    @Test("effectiveModelMirrorBaseURL and fallback chain resolve presets, custom URL, and HF_ENDPOINT")
+    func modelMirrorResolution() {
+        var config = ClerkConfig()
+        #expect(config.resolvedModelMirrorBaseURL(environment: [:]) == "https://www.modelscope.cn")
+        #expect(config.resolvedModelMirrorBaseURL(environment: ["HF_ENDPOINT": "https://mirror.example.com/"]) == "https://www.modelscope.cn")
+        #expect(
+            config.resolvedModelMirrorFallbackChain(environment: [:]) == [
+                "https://www.modelscope.cn",
+                "https://hf-mirror.com",
+                "https://huggingface.co",
+            ]
+        )
+
+        config.modelMirror = .hfMirror
+        #expect(config.resolvedModelMirrorBaseURL(environment: [:]) == "https://hf-mirror.com")
+        #expect(config.resolvedModelMirrorBaseURL(environment: ["HF_ENDPOINT": "https://mirror.example.com/"]) == "https://mirror.example.com")
+        #expect(
+            config.resolvedModelMirrorFallbackChain(environment: ["HF_ENDPOINT": "https://mirror.example.com/"]) == [
+                "https://mirror.example.com",
+                "https://www.modelscope.cn",
+                "https://huggingface.co",
+            ]
+        )
+
+        config.modelMirror = .huggingFace
+        #expect(config.resolvedModelMirrorBaseURL(environment: ["HF_ENDPOINT": "https://mirror.example.com"]) == "https://huggingface.co")
+        #expect(
+            config.resolvedModelMirrorFallbackChain(environment: [:]) == [
+                "https://huggingface.co",
+                "https://www.modelscope.cn",
+                "https://hf-mirror.com",
+            ]
+        )
+
+        config.modelMirror = .custom
+        config.customModelMirrorURL = "  https://custom.mirror.local/models/  "
+        #expect(config.resolvedModelMirrorBaseURL(environment: [:]) == "https://custom.mirror.local/models")
+        #expect(
+            config.resolvedModelMirrorFallbackChain(environment: [:]) == [
+                "https://custom.mirror.local/models",
+                "https://www.modelscope.cn",
+                "https://hf-mirror.com",
+                "https://huggingface.co",
+            ]
+        )
+
+        config.customModelMirrorURL = "   "
+        #expect(config.resolvedModelMirrorBaseURL(environment: ["HF_ENDPOINT": "https://fallback.example.com"]) == "https://fallback.example.com")
+        #expect(config.resolvedModelMirrorBaseURL(environment: [:]) == "https://www.modelscope.cn")
+        #expect(
+            config.resolvedModelMirrorFallbackChain(environment: [:]) == [
+                "https://www.modelscope.cn",
+                "https://hf-mirror.com",
+                "https://huggingface.co",
+            ]
+        )
+
+        config.customModelMirrorURL = "https://www.modelscope.cn/"
+        #expect(
+            config.resolvedModelMirrorFallbackChain(environment: [:]) == [
+                "https://www.modelscope.cn",
+                "https://hf-mirror.com",
+                "https://huggingface.co",
+            ]
+        )
+    }
+
+    @Test("WorkerModelStatus backward-compatible decoding with and without model_sources")
+    func workerModelStatusDecoding() throws {
+        let legacyJSON = """
+        {
+          "ready": true,
+          "models": {"qwen3": true},
+          "details": "ok"
+        }
+        """
+        let legacy = try JSONDecoder().decode(WorkerModelStatus.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.ready == true)
+        #expect(legacy.models == ["qwen3": true])
+        #expect(legacy.modelSources.isEmpty)
+        #expect(legacy.details == "ok")
+
+        let modern = WorkerModelStatus(
+            ready: true,
+            models: ["qwen3": true, "fluidaudio": false],
+            modelSources: ["qwen3": "bundled", "fluidaudio": "missing"]
+        )
+        let data = try JSONEncoder().encode(modern)
+        let decoded = try JSONDecoder().decode(WorkerModelStatus.self, from: data)
+        #expect(decoded == modern)
+    }
+
+    @Test("Backward-compatible FeishuConfig decoding and webhook mode round-trip")
+    func feishuConfigDecodingAndRoundTrip() throws {
+        let legacyJSON = """
+        {
+          "enabled": true,
+          "appID": "cli_legacy",
+          "rootFolderToken": "fld_legacy",
+          "receiveID": "ou_legacy",
+          "receiveIDType": "open_id"
+        }
+        """
+        let decoded = try JSONDecoder().decode(FeishuConfig.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.enabled == true)
+        #expect(decoded.mode == .selfBuiltApp)
+        #expect(decoded.webhookURL == "")
+        #expect(decoded.appID == "cli_legacy")
+
+        var webhookConfig = FeishuConfig(
+            enabled: true,
+            mode: .webhook,
+            webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/abc123"
+        )
+        webhookConfig.receiveID = ""
+        let encoded = try JSONEncoder().encode(webhookConfig)
+        let roundTripped = try JSONDecoder().decode(FeishuConfig.self, from: encoded)
+        #expect(roundTripped == webhookConfig)
+    }
+
+    @Test("ClerkConfig activePushProvider backward compatibility and round-trip")
+    func activePushProviderCompatibilityAndRoundTrip() throws {
+        let legacyEnabledJSON = """
+        {
+          "feishu": {
+            "enabled": true,
+            "appID": "cli_123"
+          }
+        }
+        """
+        let decodedEnabled = try JSONDecoder().decode(ClerkConfig.self, from: Data(legacyEnabledJSON.utf8))
+        #expect(decodedEnabled.activePushProvider == .feishu)
+        #expect(decodedEnabled.feishu.enabled == true)
+        #expect(decodedEnabled.isPushProviderEnabled(.feishu) == true)
+
+        let legacyDisabledJSON = """
+        {
+          "feishu": {
+            "enabled": false,
+            "appID": "cli_123"
+          }
+        }
+        """
+        let decodedDisabled = try JSONDecoder().decode(ClerkConfig.self, from: Data(legacyDisabledJSON.utf8))
+        #expect(decodedDisabled.activePushProvider == nil)
+        #expect(decodedDisabled.feishu.enabled == false)
+        #expect(decodedDisabled.isPushProviderEnabled(.feishu) == false)
+
+        var config = ClerkConfig()
+        #expect(config.activePushProvider == nil)
+        #expect(config.feishu.enabled == false)
+
+        config.setPushProvider(.feishu, enabled: true)
+        #expect(config.activePushProvider == .feishu)
+        #expect(config.feishu.enabled == true)
+        let enabledData = try JSONEncoder().encode(config)
+        let enabledRoundTrip = try JSONDecoder().decode(ClerkConfig.self, from: enabledData)
+        #expect(enabledRoundTrip.activePushProvider == .feishu)
+        #expect(enabledRoundTrip.feishu.enabled == true)
+
+        config.setPushProvider(.feishu, enabled: false)
+        #expect(config.activePushProvider == nil)
+        #expect(config.feishu.enabled == false)
+        let disabledData = try JSONEncoder().encode(config)
+        let disabledRoundTrip = try JSONDecoder().decode(ClerkConfig.self, from: disabledData)
+        #expect(disabledRoundTrip.activePushProvider == nil)
+        #expect(disabledRoundTrip.feishu.enabled == false)
+    }
+
+    @Test("save writes config.json with 0600 POSIX permissions")
+    func saveSetsRestrictiveFilePermissions() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-config-perms-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configURL = tempDir.appendingPathComponent("config.json")
+        let store = ClerkConfigStore(fileURL: configURL)
+        try await store.save(ClerkConfig())
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: configURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+    }
+}

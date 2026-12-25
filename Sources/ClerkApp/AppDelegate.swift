@@ -1,0 +1,229 @@
+import AppKit
+import Observation
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let viewModel = AppViewModel()
+
+    private var statusItem: NSStatusItem?
+    private var mainWindow: NSWindow?
+    private var lastForegroundRescanAt: Date = .distantPast
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppIconProvider.applyRuntimeIconIfNeeded()
+        setupStatusItem()
+        setupMainWindow()
+        startStatusObservation()
+
+        showMainWindow()
+        Task {
+            await viewModel.bootstrapIfNeeded()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        let now = Date()
+        guard now.timeIntervalSince(lastForegroundRescanAt) >= 5.0 else { return }
+        lastForegroundRescanAt = now
+        Task {
+            await viewModel.handleForegroundRescan()
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hideMainWindow()
+        return false
+    }
+
+    // MARK: - Window Management
+
+    func toggleMainWindow() {
+        if let window = mainWindow,
+           window.isVisible,
+           NSApp.isActive,
+           !window.isMiniaturized {
+            hideMainWindow()
+        } else {
+            showMainWindow()
+        }
+    }
+
+    func showMainWindow() {
+        NSApp.setActivationPolicy(.regular)
+        if let icon = AppIconProvider.loadNSImage() {
+            NSApp.applicationIconImage = icon
+        }
+        if let window = mainWindow {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func hideMainWindow() {
+        mainWindow?.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func openSettingsInMainWindow() {
+        if !viewModel.needsOnboarding {
+            viewModel.selectedSection = .general
+        }
+        showMainWindow()
+    }
+
+    func quitApp() {
+        Task {
+            await viewModel.flushPendingAutoSave()
+            await viewModel.shutdown()
+            NSApp.terminate(nil)
+        }
+    }
+
+    // MARK: - Status Item
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        statusItem = item
+        syncStatusItemAppearance()
+    }
+
+    @objc
+    private func handleStatusItemClick(_ sender: AnyObject?) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
+
+        if isRightClick {
+            showContextMenu()
+        } else {
+            toggleMainWindow()
+        }
+    }
+
+    private func showContextMenu() {
+        guard let statusItem, let button = statusItem.button else { return }
+
+        let menu = NSMenu()
+        let statusTitle: String
+        if let progress = viewModel.activeProgress {
+            let pct = Int((min(max(progress.stageProgress, 0), 1) * 100).rounded())
+            statusTitle = "状态：\(RecordingDisplay.stageLabel(for: progress.status)) \(pct)%"
+        } else {
+            statusTitle = "状态：\(viewModel.appStatus.label)"
+        }
+        let statusMenuItem = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusMenuItem.isEnabled = false
+        menu.addItem(statusMenuItem)
+
+        menu.addItem(.separator())
+
+        let isVisible = mainWindow?.isVisible == true && NSApp.isActive && mainWindow?.isMiniaturized == false
+        let toggleItem = NSMenuItem(
+            title: isVisible ? "收起主窗口" : "打开书记员",
+            action: #selector(menuToggleMainWindow),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        if !viewModel.needsOnboarding {
+            let pauseItem = NSMenuItem(
+                title: viewModel.isPaused ? "恢复监听" : "暂停监听",
+                action: #selector(menuTogglePauseWatching),
+                keyEquivalent: ""
+            )
+            pauseItem.target = self
+            pauseItem.isEnabled = viewModel.hasFullDiskAccess
+            menu.addItem(pauseItem)
+        }
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "退出书记员",
+            action: #selector(menuQuitApp),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+        button.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc
+    private func menuToggleMainWindow() {
+        toggleMainWindow()
+    }
+
+    @objc
+    private func menuTogglePauseWatching() {
+        Task {
+            await viewModel.togglePauseWatching()
+        }
+    }
+
+    @objc
+    private func menuQuitApp() {
+        quitApp()
+    }
+
+    private func setupMainWindow() {
+        let rootView = MainRootView(viewModel: viewModel)
+        let hostingController = NSHostingController(rootView: rootView)
+
+        let window = NSWindow(contentViewController: hostingController)
+        window.title = "书记员"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.setContentSize(NSSize(width: 920, height: 640))
+        window.minSize = NSSize(width: 780, height: 520)
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.setFrameAutosaveName("ClerkMainWindow")
+        window.delegate = self
+
+        mainWindow = window
+    }
+
+    private func startStatusObservation() {
+        withObservationTracking {
+            _ = viewModel.appStatus
+            _ = viewModel.activeProgress
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.syncStatusItemAppearance()
+                self?.startStatusObservation()
+            }
+        }
+    }
+
+    private func syncStatusItemAppearance() {
+        guard let button = statusItem?.button else { return }
+        let symbolName = viewModel.appStatus.sfSymbolName
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Clerk 书记员")
+        image?.isTemplate = true
+        button.image = image
+
+        if let progress = viewModel.activeProgress {
+            let pct = Int((min(max(progress.stageProgress, 0), 1) * 100).rounded())
+            button.toolTip = "书记员 - \(progress.title) (\(RecordingDisplay.stageLabel(for: progress.status)) \(pct)%)"
+        } else {
+            button.toolTip = "书记员 - \(viewModel.appStatus.label)"
+        }
+    }
+}

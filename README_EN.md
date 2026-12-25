@@ -1,0 +1,177 @@
+<div align="center">
+
+<img src="Resources/AppIcon.png" width="96" height="96" alt="Clerk App Icon" />
+
+# Clerk (书记员)
+
+**Just hit record; your Mac handles the rest — assembling the Apple ecosystem and open-source AI building blocks into one ready-to-drive macOS app.**
+
+[简体中文](README.md) | English
+
+[![Platform](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-000000?logo=apple&logoColor=white)](#system-requirements)
+[![Swift](https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white)](docs/DEVELOPMENT.md)
+[![License](https://img.shields.io/github/license/hongyang413/clerk)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/hongyang413/clerk)](https://github.com/hongyang413/clerk/releases)
+[![Stars](https://img.shields.io/github/stars/hongyang413/clerk?style=social)](https://github.com/hongyang413/clerk/stargazers)
+
+[Why Clerk](#why-clerk) · [Key Features](#key-features) · [How It Works](#how-it-works) · [System Requirements](#system-requirements) · [Getting Started](#getting-started) · [Documentation](#documentation) · [Support](#buy-me-a-coffee)
+
+</div>
+
+<!-- Uncomment after adding docs/assets/preview.png -->
+<!--
+<p align="center">
+  <img src="docs/assets/preview.png" width="820" alt="Clerk Main Workspace Preview" />
+</p>
+-->
+
+---
+
+## Why Clerk
+
+Recording conversations and meetings is easy, but turning them into usable notes is still tedious—especially when it is a **low-frequency need**:
+
+- **Apple Voice Memos** on iPhone and Apple Watch is effortless to start, but its built-in transcription quality is limited and it produces no structured summary.
+- **Enterprise meeting tools (Feishu / DingTalk)** impose free-tier minute quotas and bury the workflow behind starting a meeting first.
+- Buying dedicated **AI recorder hardware** or installing yet another **subscription recorder app** for occasional recordings carries high learning and financial overhead.
+
+**Clerk takes a pragmatic route: reuse what you already own.**
+
+If you live in the Apple ecosystem (iPhone / Apple Watch + Mac), your devices already sync Voice Memos via **iCloud**. Clerk runs as a **Mac app** rather than a mobile app because most Apple Silicon Macs have plenty of headroom sitting idle—more than enough to run open-source speech recognition and speaker diarization locally for free and privately.
+
+The costs are completely transparent:
+
+- **Biggest time cost**: the one-time setup wizard (a few minutes). Day-to-day usage is hands-free.
+- **Biggest monetary cost**: LLM API tokens used to summarize each recording (or **$0** in Local-Only mode). No subscriptions, no extra hardware.
+
+---
+
+## Key Features
+
+- **Record anywhere, zero friction**: Keep using native Apple Voice Memos on iPhone or Apple Watch—no new app to learn, no manual exports or uploads.
+- **No hardware, no subscriptions**: Speech recognition and speaker separation run locally on your Mac for free; only optional LLM summarization consumes API tokens.
+- **Audio stays on your Mac**: Raw audio files are processed strictly locally and never uploaded to third-party servers.
+- **Two clean documents per recording**: Each recording gets its own workspace folder containing a readable **Dialogue Transcript** (corrected text, inferred speaker roles, natural paragraphs) and a concise **Meeting Summary** (key conclusions, decisions, and action items).
+- **Native Feishu formatting & delivery**: Automatically converts the meeting summary into rich Feishu Docx blocks and sends a summary card to your chat or group; supports custom domain glossaries and summary prompts.
+- **Hands-off existing recordings**: First launch sets a historical watermark so old recordings are never processed unexpectedly. Review, reprocess, bulk-delete, or open any workspace folder whenever you want.
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    A["iPhone / Apple Watch<br/>Voice Memos"] -->|iCloud Sync| B["Mac Local Voice Memos"]
+    B --> C["Clerk<br/>Local ASR & Diarization"]
+    C --> D["Optional LLM API<br/>Correction / Roles / Summary"]
+    D --> E["Local Workspace Folder<br/>Transcript + Summary"]
+    D --> F["Feishu Docx & Summary Card<br/>(Extensible Push Channels)"]
+```
+
+| Stage | Reused Component / Capability | Role |
+| --- | --- | --- |
+| Capture & Sync | Apple Voice Memos + iCloud | Effortless recording and automatic sync to Mac |
+| Local Transcription | Open-source ASR + bundled diarization models | Free, private on-device transcription & speaker separation |
+| Post-Processing | Any OpenAI-compatible LLM API (DeepSeek, Qwen, etc.) | Produces the Dialogue Transcript and Meeting Summary |
+| Archive & Delivery | Local Markdown folders + Feishu Open Platform | Permanent local archive plus mobile-friendly summary cards |
+
+For deep technical details (dual-process IPC, dual-engine diarization, 4-stage edit-primitive LLM pipeline, and extension protocols), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) *(Chinese)*.
+
+---
+
+## System Requirements
+
+| Item | Requirement |
+| --- | --- |
+| Recording Device | iPhone / Apple Watch (signed into the same Apple ID as your Mac) |
+| Host Machine | Apple Silicon Mac (M1 / M2 / M3 / M4 series; **Intel Macs are not supported**) |
+| macOS | macOS 14.0 (Sonoma) or later |
+| Memory | 16 GB unified memory recommended |
+| Storage | ~10 GB free space recommended (~51 MB diarization models bundled; ~3.74 GB ASR models downloaded on first run) |
+
+---
+
+## Getting Started
+
+> [!IMPORTANT]
+> **Critical prerequisite: enable iCloud sync for Voice Memos on all your Apple devices.** This is what allows recordings from your iPhone and Apple Watch to flow automatically to your Mac.
+>
+> - **iPhone**: `Settings` → `[Your Name]` → `iCloud` → `Show All` → turn on **Voice Memos**
+> - **Apple Watch**: Paired with your iPhone on the same Apple ID; recordings sync to iPhone and then via iCloud to Mac
+> - **Mac**: `System Settings` → `[Your Name]` → `iCloud` → `Show All` → turn on **Voice Memos** (open the Mac Voice Memos app once to initialize syncing)
+
+### 1. Download & Install
+
+Grab the latest `Clerk-vX.Y.Z-arm64.dmg` (and optional `.sha256` checksum) from [GitHub Releases](https://github.com/hongyang413/clerk/releases), open the disk image, and drag `Clerk.app` into `/Applications`.
+
+> **Optional verification:** Keep both files in the same folder and run `shasum -a 256 -c Clerk-vX.Y.Z-arm64.dmg.sha256` (`: OK` confirms integrity).
+
+> **Unsigned build note:** Clerk is not yet signed/notarized with an Apple Developer ID. If macOS blocks the first launch, run once in Terminal:
+
+```sh
+xattr -cr /Applications/Clerk.app
+```
+
+### 2. Complete the One-Time Setup Wizard
+
+1. **System Permission**: Grant *Full Disk Access* so Clerk can read synced Voice Memos on your Mac.
+2. **Local Models**: Download the local speech models with one click (defaults to the fast ModelScope mirror with automatic fallback; existing local caches are auto-detected for one-click import).
+3. **AI & Feishu (Optional)**: Add an OpenAI-compatible API key (e.g., DeepSeek, Qwen) and optional Feishu push settings—or start right away in *Local-Only Mode*.
+
+### 3. Daily Use
+
+- Record normally with **Voice Memos** on your iPhone or Apple Watch.
+- Back on your Mac, Clerk automatically transcribes, summarizes, archives, and delivers your notes.
+- Click the **Clerk** icon in the menu bar to open the main workspace and browse transcripts, summaries, delivered docs, or reprocess older recordings.
+
+---
+
+## Documentation
+
+The detailed guides are currently maintained in Chinese:
+
+| Document | Description |
+| --- | --- |
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Setup wizard, iCloud sync, model management, glossary & prompts, workspace layout |
+| [docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md) | Feishu self-built app permissions, auto-created archive folder, and group Webhook |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Dual-process IPC, dual-engine diarization, 4-stage edit-primitive LLM pipeline |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Building from source, running unit tests, packaging `Clerk.app` |
+| [docs/FAQ.md](docs/FAQ.md) | Troubleshooting sync, Gatekeeper, permissions, model downloads, costs, and memory |
+
+---
+
+## License & Credits
+
+Licensed under the [Apache License 2.0](LICENSE). Third-party dependency and bundled model attributions are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); security and privacy boundaries are documented in [SECURITY.md](SECURITY.md). Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Built on top of:
+
+- [mlx-audio-swift](https://github.com/Blaizzy/mlx-audio-swift) (MIT)
+- [speech-swift](https://github.com/soniqo/speech-swift) (Apache 2.0)
+- [Argmax SpeakerKit](https://github.com/argmaxinc/argmax-oss-swift) (MIT)
+- [Qwen3-ASR & Qwen3-ForcedAligner](https://github.com/QwenLM/Qwen3-ASR) (Apache 2.0)
+
+Bundled Community-1 and SpeakerKit CoreML diarization weights are licensed under CC BY 4.0 with attribution included.
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/#hongyang413/clerk&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=hongyang413/clerk&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=hongyang413/clerk&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=hongyang413/clerk&type=Date" />
+  </picture>
+</a>
+
+---
+
+## Buy Me a Coffee
+
+If Clerk saves you time turning voice memos into clear meeting notes, a **Star ⭐** is appreciated — or you can buy the author a coffee ☕
+
+<div align="center">
+  <img src="docs/assets/wechat-pay.png" width="220" alt="WeChat Pay QR Code" />
+  <p><sub>Scan with WeChat to buy the author a coffee ☕</sub></p>
+</div>

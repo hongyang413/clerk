@@ -1,0 +1,552 @@
+import Foundation
+
+public enum ModelMirrorPreset: String, Codable, Sendable, CaseIterable {
+    case modelScope = "modelscope"
+    case hfMirror = "hf_mirror"
+    case huggingFace = "huggingface"
+    case custom = "custom"
+}
+
+public enum PowerMode: String, Codable, Sendable, CaseIterable {
+    case realtimeAlwaysOn = "realtime_always_on"
+    case powerSavingWakeRescan = "power_saving_wake_rescan"
+}
+
+public enum WorkerMemoryMode: Codable, Sendable, Equatable {
+    case lazyIdleExit(timeoutSeconds: Int)
+    case alwaysResident
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case timeoutSeconds = "timeout_seconds"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let mode = try container.decode(String.self, forKey: .mode)
+        switch mode {
+        case "lazy_idle_exit":
+            let timeout = try container.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 600
+            self = .lazyIdleExit(timeoutSeconds: timeout)
+        case "always_resident":
+            self = .alwaysResident
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .mode,
+                in: container,
+                debugDescription: "Unknown WorkerMemoryMode: \(mode)"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .lazyIdleExit(timeoutSeconds):
+            try container.encode("lazy_idle_exit", forKey: .mode)
+            try container.encode(timeoutSeconds, forKey: .timeoutSeconds)
+        case .alwaysResident:
+            try container.encode("always_resident", forKey: .mode)
+        }
+    }
+}
+
+public enum FeishuReceiveIDType: String, Codable, Sendable, CaseIterable {
+    case openID = "open_id"
+    case chatID = "chat_id"
+}
+
+public enum FeishuIntegrationMode: String, Codable, Sendable, CaseIterable {
+    case selfBuiltApp = "self_built_app"
+    case webhook = "webhook"
+}
+
+public enum PushProvider: String, Codable, Sendable, CaseIterable, Identifiable {
+    case feishu = "feishu"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .feishu:
+            return "飞书"
+        }
+    }
+}
+
+public enum DefaultAIPrompts {
+    public static let dialogueOrganizationInstructions = """
+    你是一位专业的录音转写精校专家。请将本段原始语音转写（带 `S0`、`S1`... 短说话人编号与时间戳）校对整理为干净、准确、可读的「对话实录」，**严禁做总结、改写立场或压缩业务细节**。
+
+    精校规则：
+    1. 完整通读本段原文后再逐轮校对，不得跳读或凭局部猜测。
+    2. 说话人识别与声纹纠偏线索：根据称呼、自称、话题归属和主导权判断各短编号角色线索；若发现同一人的连续长段发言疑似被误拆分到多个短编号，在线索区明确说明疑似归并关系及依据。正文严格保留原始短编号 `@S0[MM:SS-MM:SS]:`，不要在此处展开长角色名。
+    3. 碎片合并与去噪：将同一说话人连续断句、碎句合并为通顺段落；剔除口语卡顿、无意义重复词和单独语气词（如“嗯、啊、那个”）；保留有明确表态意义的回应（确认、反对、补充）。
+    4. 基于上下文的 ASR 错别字纠偏：先识别行业、产品与技术语境，修正明显同音错字、英文缩写误写及专有名词误差，在线索区记录 `误识别词->正确词`。**严禁擅自替换已是标准领域的专业术语或产品/项目专有名词**；发音含糊无法确认处保留原意或用括号简要标注，严禁脑补或篡改观点。
+    5. 只输出「谁在什么时间说了什么事」，不做主题分章、不做摘要总结。
+    """
+
+    public static let summarySynthesisInstructions = """
+    你是一位专业的会议纪要专家。请基于已经精校完成、说话人已归并的干净对话实录，生成高质量、结构化的「会议总结」。
+
+    要求如下：
+    1. category：根据说话人数、时长与内容归类为 personalNote / oneOnOne / meeting / lecture。
+    2. title：简明扼要的中文标题（不超过 30 字），概括核心主题，不要包含日期或“录音”等无意义前缀。
+    3. keyTopics：提取 3~8 个核心关键词或议题标签。
+    4. summary：按议题提炼 3~6 条可快速阅读的核心结论、重要背景、分歧点与关键数字/比例/边界条件，严禁空洞概括或虚构原文不存在的事实。**每条编号结论单独占一行（使用 `\\n` 换行分隔），不要挤在同一行**。
+    5. actionItems：提取明确可执行的待办事项（Action Items），尽量补全 owner（责任人）与 due（时间节点），未提及填 null。
+    6. decisions：提炼已达成的明确结论、原则或共识。
+    7. discussionMarkdown（主题讨论精要）：
+       - 按时间顺序与**讨论主题**划分章节，使用 `### 1. 议题标题 [MM:SS - MM:SS]` 格式。
+       - 若会议中途发生明显阶段切换（如领导离场后团队复盘、切换议题），需单独分章并在标题中标明。
+       - **这不是全文转写流水账，而是经过结构化总结的内容**：用简洁的要点列表、小标题、关键案例/类比、分歧点和结论呈现各方观点与推进逻辑，保留核心论据、数字与责任分工。
+       - 所有时间戳必须严格对应原文区间；严禁虚构原文不存在的结论、数字、承诺或待办事项。
+    """
+}
+
+public struct AIConfig: Codable, Sendable, Equatable {
+    public var baseURL: String
+    public var model: String
+    public var chunkCharacterLimit: Int
+    public var customDialoguePrompt: String?
+    public var customSummaryPrompt: String?
+    public var domainGlossary: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case baseURL
+        case model
+        case chunkCharacterLimit
+        case customDialoguePrompt
+        case customSummaryPrompt
+        case domainGlossary
+    }
+
+    public init(
+        baseURL: String = "https://api.openai.com/v1",
+        model: String = "gpt-4o-mini",
+        chunkCharacterLimit: Int = 15_000,
+        customDialoguePrompt: String? = nil,
+        customSummaryPrompt: String? = nil,
+        domainGlossary: [String] = []
+    ) {
+        self.baseURL = baseURL
+        self.model = model
+        self.chunkCharacterLimit = chunkCharacterLimit
+        self.customDialoguePrompt = customDialoguePrompt
+        self.customSummaryPrompt = customSummaryPrompt
+        self.domainGlossary = Self.normalizeGlossaryEntries(domainGlossary)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = AIConfig()
+        self.baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? defaults.baseURL
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        self.chunkCharacterLimit = try container.decodeIfPresent(Int.self, forKey: .chunkCharacterLimit) ?? defaults.chunkCharacterLimit
+        self.customDialoguePrompt = try container.decodeIfPresent(String.self, forKey: .customDialoguePrompt)
+        self.customSummaryPrompt = try container.decodeIfPresent(String.self, forKey: .customSummaryPrompt)
+        self.domainGlossary = Self.normalizeGlossaryEntries(
+            try container.decodeIfPresent([String].self, forKey: .domainGlossary) ?? defaults.domainGlossary
+        )
+    }
+
+    public static func parseDomainGlossary(_ raw: String) -> [String] {
+        let separators = CharacterSet(charactersIn: "\n\r,，、;；")
+        return normalizeGlossaryEntries(raw.components(separatedBy: separators))
+    }
+
+    private static func normalizeGlossaryEntries(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    public var formattedDomainGlossary: String {
+        domainGlossary.joined(separator: "、")
+    }
+
+    public var isUsingCustomDialoguePrompt: Bool {
+        guard let trimmed = customDialoguePrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return false
+        }
+        return trimmed != DefaultAIPrompts.dialogueOrganizationInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var isUsingCustomSummaryPrompt: Bool {
+        guard let trimmed = customSummaryPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return false
+        }
+        return trimmed != DefaultAIPrompts.summarySynthesisInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var effectiveDialoguePrompt: String {
+        if let trimmed = customDialoguePrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return trimmed
+        }
+        return DefaultAIPrompts.dialogueOrganizationInstructions
+    }
+
+    public var effectiveSummaryPrompt: String {
+        if let trimmed = customSummaryPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return trimmed
+        }
+        return DefaultAIPrompts.summarySynthesisInstructions
+    }
+}
+
+public struct FeishuConfig: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var mode: FeishuIntegrationMode
+    public var appID: String
+    public var rootFolderToken: String
+    public var receiveID: String
+    public var receiveIDType: FeishuReceiveIDType
+    public var webhookURL: String
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case mode
+        case appID
+        case rootFolderToken
+        case receiveID
+        case receiveIDType
+        case webhookURL
+    }
+
+    public init(
+        enabled: Bool = false,
+        appID: String = "",
+        rootFolderToken: String = "",
+        receiveID: String = "",
+        receiveIDType: FeishuReceiveIDType = .openID,
+        mode: FeishuIntegrationMode = .selfBuiltApp,
+        webhookURL: String = ""
+    ) {
+        self.enabled = enabled
+        self.mode = mode
+        self.appID = appID
+        self.rootFolderToken = rootFolderToken
+        self.receiveID = receiveID
+        self.receiveIDType = receiveIDType
+        self.webhookURL = webhookURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = FeishuConfig()
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? defaults.enabled
+        self.mode = try container.decodeIfPresent(FeishuIntegrationMode.self, forKey: .mode) ?? defaults.mode
+        self.appID = try container.decodeIfPresent(String.self, forKey: .appID) ?? defaults.appID
+        self.rootFolderToken = try container.decodeIfPresent(String.self, forKey: .rootFolderToken) ?? defaults.rootFolderToken
+        self.receiveID = try container.decodeIfPresent(String.self, forKey: .receiveID) ?? defaults.receiveID
+        self.receiveIDType = try container.decodeIfPresent(FeishuReceiveIDType.self, forKey: .receiveIDType) ?? defaults.receiveIDType
+        self.webhookURL = try container.decodeIfPresent(String.self, forKey: .webhookURL) ?? defaults.webhookURL
+    }
+}
+
+public struct ClerkConfig: Codable, Sendable, Equatable {
+    public var ai: AIConfig
+    public var feishu: FeishuConfig
+    public var activePushProvider: PushProvider?
+    public var localArchiveDirectory: String
+    public var powerMode: PowerMode
+    public var workerMemoryMode: WorkerMemoryMode
+    public var asrProvider: String
+    public var asrModel: String
+    public var asrLanguage: String
+    public var enableForcedAligner: Bool
+    public var diarizationEnabled: Bool
+    public var diarizationProvider: String
+    public var shortRecordingDiarizationThresholdSeconds: Double
+    public var localOnlyMode: Bool
+    public var workerSocketPath: String
+    public var externalWorkerSocketPath: String?
+    public var reprocessOnHashChange: Bool
+    public var launchAtLogin: Bool
+    public var modelMirror: ModelMirrorPreset
+    public var customModelMirrorURL: String
+    public var debugModeEnabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ai
+        case feishu
+        case activePushProvider
+        case localArchiveDirectory
+        case powerMode
+        case workerMemoryMode
+        case asrProvider
+        case asrModel
+        case asrLanguage
+        case enableForcedAligner
+        case diarizationEnabled
+        case diarizationProvider
+        case shortRecordingDiarizationThresholdSeconds
+        case localOnlyMode
+        case workerSocketPath
+        case externalWorkerSocketPath
+        case reprocessOnHashChange
+        case launchAtLogin
+        case modelMirror
+        case customModelMirrorURL
+        case debugModeEnabled
+    }
+
+    public init(
+        ai: AIConfig = AIConfig(),
+        feishu: FeishuConfig = FeishuConfig(),
+        activePushProvider: PushProvider? = nil,
+        localArchiveDirectory: String = ClerkPaths.defaultArchiveDirectory.path,
+        powerMode: PowerMode = .powerSavingWakeRescan,
+        workerMemoryMode: WorkerMemoryMode = .lazyIdleExit(timeoutSeconds: 600),
+        asrProvider: String = "mlx-qwen3-asr",
+        asrModel: String = "qwen3-asr-1.7b-8bit",
+        asrLanguage: String = "auto",
+        enableForcedAligner: Bool = true,
+        diarizationEnabled: Bool = true,
+        diarizationProvider: String = "speech-swift-argmax",
+        shortRecordingDiarizationThresholdSeconds: Double = 15.0,
+        localOnlyMode: Bool = false,
+        workerSocketPath: String = ClerkPaths.defaultWorkerSocketURL.path,
+        externalWorkerSocketPath: String? = nil,
+        reprocessOnHashChange: Bool = false,
+        launchAtLogin: Bool = false,
+        modelMirror: ModelMirrorPreset = .modelScope,
+        customModelMirrorURL: String = "",
+        debugModeEnabled: Bool = false
+    ) {
+        self.ai = ai
+        var normalizedFeishu = feishu
+        if let activePushProvider {
+            self.activePushProvider = activePushProvider
+            normalizedFeishu.enabled = (activePushProvider == .feishu)
+        } else {
+            self.activePushProvider = normalizedFeishu.enabled ? .feishu : nil
+        }
+        self.feishu = normalizedFeishu
+        self.localArchiveDirectory = localArchiveDirectory
+        self.powerMode = powerMode
+        self.workerMemoryMode = workerMemoryMode
+        self.asrProvider = asrProvider
+        self.asrModel = asrModel
+        self.asrLanguage = asrLanguage
+        self.enableForcedAligner = enableForcedAligner
+        self.diarizationEnabled = diarizationEnabled
+        self.diarizationProvider = diarizationProvider
+        self.shortRecordingDiarizationThresholdSeconds = shortRecordingDiarizationThresholdSeconds
+        self.localOnlyMode = localOnlyMode
+        self.workerSocketPath = workerSocketPath
+        self.externalWorkerSocketPath = externalWorkerSocketPath
+        self.reprocessOnHashChange = reprocessOnHashChange
+        self.launchAtLogin = launchAtLogin
+        self.modelMirror = modelMirror
+        self.customModelMirrorURL = customModelMirrorURL
+        self.debugModeEnabled = debugModeEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = ClerkConfig()
+        self.ai = try container.decodeIfPresent(AIConfig.self, forKey: .ai) ?? defaults.ai
+        var decodedFeishu = try container.decodeIfPresent(FeishuConfig.self, forKey: .feishu) ?? defaults.feishu
+        if container.contains(.activePushProvider) {
+            let decodedProvider = try container.decodeIfPresent(PushProvider.self, forKey: .activePushProvider)
+            self.activePushProvider = decodedProvider
+            decodedFeishu.enabled = (decodedProvider == .feishu)
+        } else {
+            self.activePushProvider = decodedFeishu.enabled ? .feishu : nil
+        }
+        self.feishu = decodedFeishu
+        self.localArchiveDirectory = try container.decodeIfPresent(String.self, forKey: .localArchiveDirectory) ?? defaults.localArchiveDirectory
+        self.powerMode = try container.decodeIfPresent(PowerMode.self, forKey: .powerMode) ?? defaults.powerMode
+        self.workerMemoryMode = try container.decodeIfPresent(WorkerMemoryMode.self, forKey: .workerMemoryMode) ?? defaults.workerMemoryMode
+        self.asrProvider = try container.decodeIfPresent(String.self, forKey: .asrProvider) ?? defaults.asrProvider
+        self.asrModel = try container.decodeIfPresent(String.self, forKey: .asrModel) ?? defaults.asrModel
+        self.asrLanguage = try container.decodeIfPresent(String.self, forKey: .asrLanguage) ?? defaults.asrLanguage
+        self.enableForcedAligner = try container.decodeIfPresent(Bool.self, forKey: .enableForcedAligner) ?? defaults.enableForcedAligner
+        self.diarizationEnabled = try container.decodeIfPresent(Bool.self, forKey: .diarizationEnabled) ?? defaults.diarizationEnabled
+        self.diarizationProvider = try container.decodeIfPresent(String.self, forKey: .diarizationProvider) ?? defaults.diarizationProvider
+        self.shortRecordingDiarizationThresholdSeconds = try container.decodeIfPresent(Double.self, forKey: .shortRecordingDiarizationThresholdSeconds) ?? defaults.shortRecordingDiarizationThresholdSeconds
+        self.localOnlyMode = try container.decodeIfPresent(Bool.self, forKey: .localOnlyMode) ?? defaults.localOnlyMode
+        self.workerSocketPath = try container.decodeIfPresent(String.self, forKey: .workerSocketPath) ?? defaults.workerSocketPath
+        self.externalWorkerSocketPath = try container.decodeIfPresent(String.self, forKey: .externalWorkerSocketPath)
+        self.reprocessOnHashChange = try container.decodeIfPresent(Bool.self, forKey: .reprocessOnHashChange) ?? defaults.reprocessOnHashChange
+        self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
+        self.modelMirror = try container.decodeIfPresent(ModelMirrorPreset.self, forKey: .modelMirror) ?? defaults.modelMirror
+        self.customModelMirrorURL = try container.decodeIfPresent(String.self, forKey: .customModelMirrorURL) ?? defaults.customModelMirrorURL
+        self.debugModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .debugModeEnabled) ?? defaults.debugModeEnabled
+    }
+
+    public func isPushProviderEnabled(_ provider: PushProvider) -> Bool {
+        activePushProvider == provider
+    }
+
+    public mutating func setPushProvider(_ provider: PushProvider, enabled: Bool) {
+        if enabled {
+            activePushProvider = provider
+        } else if activePushProvider == provider {
+            activePushProvider = nil
+        }
+        feishu.enabled = (activePushProvider == .feishu)
+    }
+
+    public var effectiveWorkerSocketPath: String {
+        if let external = externalWorkerSocketPath, !external.isEmpty {
+            return external
+        }
+        return workerSocketPath
+    }
+
+    public var effectiveModelMirrorBaseURL: String {
+        resolvedModelMirrorBaseURL()
+    }
+
+    public var effectiveModelMirrorFallbackChain: [String] {
+        resolvedModelMirrorFallbackChain()
+    }
+
+    public func resolvedModelMirrorBaseURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        let envEndpoint = environment["HF_ENDPOINT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        switch modelMirror {
+        case .modelScope:
+            return "https://www.modelscope.cn"
+        case .huggingFace:
+            return "https://huggingface.co"
+        case .hfMirror:
+            if let envEndpoint, !envEndpoint.isEmpty {
+                return envEndpoint
+            }
+            return "https://hf-mirror.com"
+        case .custom:
+            let custom = customModelMirrorURL
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !custom.isEmpty {
+                return custom
+            }
+            if let envEndpoint, !envEndpoint.isEmpty {
+                return envEndpoint
+            }
+            return "https://www.modelscope.cn"
+        }
+    }
+
+    public func resolvedModelMirrorFallbackChain(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
+        let primary = resolvedModelMirrorBaseURL(environment: environment)
+        let fallbacks: [String]
+        switch modelMirror {
+        case .modelScope:
+            fallbacks = ["https://hf-mirror.com", "https://huggingface.co"]
+        case .hfMirror:
+            fallbacks = ["https://www.modelscope.cn", "https://huggingface.co"]
+        case .huggingFace:
+            fallbacks = ["https://www.modelscope.cn", "https://hf-mirror.com"]
+        case .custom:
+            fallbacks = ["https://www.modelscope.cn", "https://hf-mirror.com", "https://huggingface.co"]
+        }
+
+        var result: [String] = []
+        var seen: Set<String> = []
+        for candidate in [primary] + fallbacks {
+            let trimmed = candidate
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+}
+
+public enum ClerkPaths {
+    public static var applicationSupportDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Clerk", isDirectory: true)
+    }
+
+    public static var defaultConfigURL: URL {
+        applicationSupportDirectory.appendingPathComponent("config.json")
+    }
+
+    public static var defaultDatabaseURL: URL {
+        applicationSupportDirectory.appendingPathComponent("clerk.db")
+    }
+
+    public static var defaultStagingDirectory: URL {
+        applicationSupportDirectory.appendingPathComponent("staging", isDirectory: true)
+    }
+
+    public static var defaultArtifactsDirectory: URL {
+        applicationSupportDirectory.appendingPathComponent("artifacts", isDirectory: true)
+    }
+
+    public static var defaultRunDirectory: URL {
+        applicationSupportDirectory.appendingPathComponent("run", isDirectory: true)
+    }
+
+    public static var defaultWorkerSocketURL: URL {
+        defaultRunDirectory.appendingPathComponent("worker.sock")
+    }
+
+    public static var defaultSecretsURL: URL {
+        applicationSupportDirectory.appendingPathComponent("secrets.enc")
+    }
+
+    public static var defaultArchiveDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents")
+        return docs.appendingPathComponent("Clerk", isDirectory: true)
+    }
+}
+
+public actor ClerkConfigStore {
+    private let fileURL: URL
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+
+    public init(fileURL: URL = ClerkPaths.defaultConfigURL) {
+        self.fileURL = fileURL
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        self.encoder = encoder
+        self.decoder = JSONDecoder()
+    }
+
+    public func load() throws -> ClerkConfig {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return ClerkConfig()
+        }
+        let data = try Data(contentsOf: fileURL)
+        return try decoder.decode(ClerkConfig.self, from: data)
+    }
+
+    public func save(_ config: ClerkConfig) throws {
+        let dir = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let data = try encoder.encode(config)
+        try data.write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: fileURL.path
+        )
+    }
+}
