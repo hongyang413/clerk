@@ -239,6 +239,11 @@ public protocol WorkerClientProtocol: Sendable {
     func modelStatus() async throws -> WorkerModelStatus
     func runJob(_ request: WorkerJobRequest) -> AsyncThrowingStream<WorkerJobStreamEvent, Error>
     func cancelJob(id: String) async throws
+    func forceStop() async
     func unloadModels() async throws
     func shutdown() async throws
+}
+
+public extension WorkerClientProtocol {
+    func forceStop() async {}
 }

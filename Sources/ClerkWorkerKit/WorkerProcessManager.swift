@@ -1,4 +1,5 @@
 import ClerkCore
+import Darwin
 import Foundation
 
 public enum WorkerProcessError: Error, LocalizedError, Sendable {
@@ -123,6 +124,34 @@ public actor WorkerProcessManager: WorkerClientProtocol {
     public func cancelJob(id: String) async throws {
         let client = try await ensureClient()
         try await client.cancelJob(id: id)
+    }
+
+    public func forceStop() async {
+        idleShutdownTask?.cancel()
+        idleShutdownTask = nil
+
+        if externalSocketPath != nil {
+            let client = UnixSocketClient(socketPath: activeSocketPath)
+            try? await client.shutdown()
+            return
+        }
+
+        guard let proc = process, proc.isRunning else {
+            process = nil
+            return
+        }
+
+        let pid = proc.processIdentifier
+        proc.terminate()
+
+        let deadline = Date().addingTimeInterval(0.8)
+        while proc.isRunning && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        if proc.isRunning {
+            kill(pid, SIGKILL)
+        }
+        process = nil
     }
 
     public func unloadModels() async throws {

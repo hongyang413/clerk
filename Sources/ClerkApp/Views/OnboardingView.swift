@@ -253,7 +253,7 @@ struct OnboardingView: View {
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.green)
 
-                        Text("为避免首次启用自动转写大量旧录音，存量记录已默认标记为「历史存量」。进入主工作台后，你可随时在「历史存量」列表中手动挑选单条补跑。")
+                        Text("为避免首次启用自动转写大量旧录音，存量记录已默认标记为「未处理」。进入主工作台后，你可随时在「原始录音」列表中手动挑选单条补跑。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {

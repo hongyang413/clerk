@@ -12,6 +12,7 @@ private struct MockAudioNormalizer: AudioNormalizer {
 
 private actor MockWorkerClient: WorkerClientProtocol {
     var lastRequest: WorkerJobRequest?
+    var runCount = 0
 
     func health() async throws -> WorkerHealth {
         WorkerHealth(status: "ok")
@@ -48,6 +49,7 @@ private actor MockWorkerClient: WorkerClientProtocol {
 
     private func recordRequest(_ request: WorkerJobRequest) {
         lastRequest = request
+        runCount += 1
     }
 
     func cancelJob(id: String) async throws {}
@@ -55,16 +57,18 @@ private actor MockWorkerClient: WorkerClientProtocol {
     func shutdown() async throws {}
 }
 
-private struct MockPostProcessor: PostProcessor {
+private actor MockPostProcessor: PostProcessor {
     let id = "mock_post_processor"
+    var callCount = 0
     func process(transcript: AlignedTranscript, context: RecordingContext) async throws -> MeetingArtifact {
-        MeetingArtifact(
+        callCount += 1
+        return MeetingArtifact(
             recordingID: context.recordingID,
             title: context.sourceTitle ?? "Mock Title",
             category: .personalNote,
             recordedAt: context.recordedAt,
             duration: context.duration,
-            summary: "Summary",
+            summary: "Summary \(callCount)",
             actionItems: [],
             decisions: [],
             keyTopics: ["Test"],
@@ -104,11 +108,13 @@ private actor MockArchiveTarget: ArchiveTarget {
 private actor MockNotifier: Notifier {
     let id = "mock_notifier"
     let displayName = "Mock Notifier"
+    var callCount = 0
     var notifiedArchives: [ArchiveRecord] = []
 
     func validateConfig() async throws {}
 
     func notify(artifact: MeetingArtifact, archives: [ArchiveRecord]) async throws {
+        callCount += 1
         notifiedArchives = archives
     }
 
@@ -247,5 +253,126 @@ struct PipelineCoordinatorTests {
         // Local archive already succeeded, so it should NOT be called a second time
         #expect(await localArchive.callCount == 1)
         #expect(await feishuArchive.callCount == 2)
+    }
+
+    @Test("resummarize reuses transcript, updates local only, and skips remote push")
+    func resummarizeReusesTranscriptAndSkipsRemotePush() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("clerk-resum-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceFile = tempDir.appendingPathComponent("meeting.m4a")
+        try Data("AUDIO".utf8).write(to: sourceFile)
+
+        let stateStore = try SQLiteStateStore(databaseURL: tempDir.appendingPathComponent("state.sqlite"))
+        let worker = MockWorkerClient()
+        let postProcessor = MockPostProcessor()
+        let localArchive = MockArchiveTarget(id: "local_markdown", displayName: "Local")
+        let feishuArchive = MockArchiveTarget(id: "feishu_doc", displayName: "Feishu")
+        let notifier = MockNotifier()
+
+        let coordinator = PipelineCoordinator(
+            stateStore: stateStore,
+            configProvider: { ClerkConfig() },
+            normalizer: MockAudioNormalizer(duration: 30.0),
+            workerClient: worker,
+            postProcessor: postProcessor,
+            archiveTargets: [localArchive, feishuArchive],
+            notifiers: [notifier],
+            stagingDirectory: tempDir.appendingPathComponent("staging"),
+            artifactsDirectory: tempDir.appendingPathComponent("artifacts")
+        )
+
+        let audio = DiscoveredAudio(
+            sourceID: "vm-resum",
+            fileURL: sourceFile,
+            title: "Weekly Sync",
+            recordedAt: Date(),
+            contentHash: "hash_resum"
+        )
+        let rec = try await coordinator.enqueue(audio)!
+        await coordinator.drainQueue()
+
+        #expect(await worker.runCount == 1)
+        #expect(await postProcessor.callCount == 1)
+        #expect(await localArchive.callCount == 1)
+        #expect(await feishuArchive.callCount == 1)
+        #expect(await notifier.callCount == 1)
+
+        // Manual resummarize: reuse transcript, re-run AI, update local only, skip Feishu/notifier
+        try await coordinator.resummarize(recordingID: rec.id)
+        await coordinator.drainQueue()
+
+        let doneRec = try await stateStore.recording(id: rec.id)
+        #expect(doneRec?.status == .done)
+        #expect(await worker.runCount == 1)
+        #expect(await postProcessor.callCount == 2)
+        #expect(await localArchive.callCount == 2)
+        #expect(await feishuArchive.callCount == 1)
+        #expect(await notifier.callCount == 1)
+
+        // Manual repush: skip worker/AI/local, force remote archive & notifier
+        try await coordinator.repush(recordingID: rec.id)
+        await coordinator.drainQueue()
+
+        let repushedRec = try await stateStore.recording(id: rec.id)
+        #expect(repushedRec?.status == .done)
+        #expect(await worker.runCount == 1)
+        #expect(await postProcessor.callCount == 2)
+        #expect(await localArchive.callCount == 2)
+        #expect(await feishuArchive.callCount == 2)
+        #expect(await notifier.callCount == 2)
+    }
+
+    @Test("Cancelling a re-run restores previous done status; isCancellableStage excludes archive/notify")
+    func cancelRestoresPreviousStatusAndStageRules() async throws {
+        #expect(PipelineCoordinator.isCancellableStage(.decoding))
+        #expect(PipelineCoordinator.isCancellableStage(.transcribing))
+        #expect(PipelineCoordinator.isCancellableStage(.diarizing))
+        #expect(PipelineCoordinator.isCancellableStage(.aligning))
+        #expect(PipelineCoordinator.isCancellableStage(.summarizing))
+        #expect(!PipelineCoordinator.isCancellableStage(.archiving))
+        #expect(!PipelineCoordinator.isCancellableStage(.notifying))
+        #expect(!PipelineCoordinator.isCancellableStage(.done))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("clerk-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceFile = tempDir.appendingPathComponent("note.m4a")
+        try Data("AUDIO".utf8).write(to: sourceFile)
+
+        let stateStore = try SQLiteStateStore(databaseURL: tempDir.appendingPathComponent("state.sqlite"))
+        let coordinator = PipelineCoordinator(
+            stateStore: stateStore,
+            configProvider: { ClerkConfig() },
+            normalizer: MockAudioNormalizer(duration: 10.0),
+            workerClient: MockWorkerClient(),
+            postProcessor: MockPostProcessor(),
+            archiveTargets: [MockArchiveTarget(id: "local_markdown", displayName: "Local")],
+            notifiers: [],
+            stagingDirectory: tempDir.appendingPathComponent("staging"),
+            artifactsDirectory: tempDir.appendingPathComponent("artifacts")
+        )
+
+        let audio = DiscoveredAudio(
+            sourceID: "vm-cancel",
+            fileURL: sourceFile,
+            title: "Cancel Test",
+            recordedAt: Date(),
+            contentHash: "hash_cancel"
+        )
+        let rec = try await coordinator.enqueue(audio)!
+        await coordinator.drainQueue()
+        #expect((try await stateStore.recording(id: rec.id))?.status == .done)
+
+        // Queue resummarize and immediately cancel before drain completes
+        try await coordinator.resummarize(recordingID: rec.id)
+        let cancelled = await coordinator.cancelRecording(id: rec.id)
+        #expect(cancelled)
+        await coordinator.drainQueue()
+
+        let restored = try await stateStore.recording(id: rec.id)
+        #expect(restored?.status == .done)
     }
 }

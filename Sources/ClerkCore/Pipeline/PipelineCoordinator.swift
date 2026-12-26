@@ -21,6 +21,14 @@ public enum PipelineError: Error, LocalizedError, Sendable {
 }
 
 public actor PipelineCoordinator {
+    private struct QueuedJob: Sendable {
+        let recordingID: String
+        let mode: RequeueMode
+        let preRunStatus: RecordingStatus
+        let preRunErrorStage: String?
+        let preRunErrorMessage: String?
+    }
+
     private let stateStore: SQLiteStateStore
     private let configProvider: @Sendable () async throws -> ClerkConfig
     private let normalizer: any AudioNormalizer
@@ -33,10 +41,23 @@ public actor PipelineCoordinator {
     private let stabilizer: (@Sendable (URL) async throws -> Void)?
     private let onActiveCountChanged: (@Sendable (Int) async -> Void)?
 
-    private var queue: [String] = []
+    private var queue: [QueuedJob] = []
     private var drainTask: Task<Void, Never>?
+    private var activeJob: QueuedJob?
+    private var activeJobTask: Task<Void, Never>?
+    private var activeStage: RecordingStatus = .queued
+    private var cancelledRecordingIDs: Set<String> = []
     private var activeCount = 0
     private var continuations: [UUID: AsyncStream<PipelineProgressSnapshot>.Continuation] = [:]
+
+    public static func isCancellableStage(_ status: RecordingStatus) -> Bool {
+        switch status {
+        case .discovered, .stabilizing, .queued, .decoding, .transcribing, .diarizing, .aligning, .summarizing:
+            return true
+        case .ignoredExisting, .hidden, .archiving, .notifying, .done, .failed, .cancelled:
+            return false
+        }
+    }
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -147,32 +168,113 @@ public actor PipelineCoordinator {
         }
 
         try await transition(recordID: record.id, title: title, to: .queued, progress: 0.1)
-        enqueueID(record.id)
+        enqueueJob(QueuedJob(
+            recordingID: record.id,
+            mode: .resume,
+            preRunStatus: .discovered,
+            preRunErrorStage: nil,
+            preRunErrorMessage: nil
+        ))
         return try await stateStore.recording(id: record.id)
     }
 
     public func requeue(recordingID: String, forceFresh: Bool = false) async throws {
-        let record = try await stateStore.requeueRecording(id: recordingID, forceFresh: forceFresh)
-        let title = record.title ?? URL(fileURLWithPath: record.sourcePath).deletingPathExtension().lastPathComponent
+        try await requeue(recordingID: recordingID, mode: forceFresh ? .fullFresh : .resume)
+    }
+
+    public func requeue(recordingID: String, mode: RequeueMode) async throws {
+        guard let existing = try await stateStore.recording(id: recordingID) else {
+            throw PipelineError.artifactNotFound(recordingID)
+        }
+        cancelledRecordingIDs.remove(recordingID)
+        let preRunStatus = existing.status
+        let preRunErrorStage = existing.errorStage
+        let preRunErrorMessage = existing.errorMessage
+
+        try await stateStore.updateStatus(
+            recordingID: recordingID,
+            status: .queued,
+            errorStage: nil,
+            errorMessage: nil
+        )
+        let title = existing.title ?? URL(fileURLWithPath: existing.sourcePath).deletingPathExtension().lastPathComponent
         publish(PipelineProgressSnapshot(
-            recordingID: record.id,
+            recordingID: existing.id,
             title: title,
             status: .queued,
             stageProgress: 0.1
         ))
-        enqueueID(record.id)
+        enqueueJob(QueuedJob(
+            recordingID: existing.id,
+            mode: mode,
+            preRunStatus: preRunStatus,
+            preRunErrorStage: preRunErrorStage,
+            preRunErrorMessage: preRunErrorMessage
+        ))
+    }
+
+    public func resummarize(recordingID: String) async throws {
+        try await requeue(recordingID: recordingID, mode: .resummarize)
+    }
+
+    public func repush(recordingID: String) async throws {
+        try await requeue(recordingID: recordingID, mode: .pushOnly)
+    }
+
+    @discardableResult
+    public func cancelRecording(id: String) async -> Bool {
+        if let queuedIndex = queue.firstIndex(where: { $0.recordingID == id }) {
+            let job = queue.remove(at: queuedIndex)
+            let record = try? await stateStore.recording(id: id)
+            let title = record?.title ?? record.map { URL(fileURLWithPath: $0.sourcePath).deletingPathExtension().lastPathComponent } ?? id
+            await finalizeCancelled(job: job, title: title)
+            return true
+        }
+
+        guard let current = activeJob, current.recordingID == id else {
+            return false
+        }
+        guard Self.isCancellableStage(activeStage) else {
+            return false
+        }
+
+        cancelledRecordingIDs.insert(id)
+        let stage = activeStage
+        let task = activeJobTask
+        task?.cancel()
+
+        if stage == .transcribing || stage == .diarizing || stage == .aligning {
+            let client = workerClient
+            Task {
+                try? await client.cancelJob(id: id)
+                await client.forceStop()
+            }
+        }
+        return true
     }
 
     public func recoverAndStart() async throws {
         let recovered = try await stateStore.recoverInFlightRecordings()
         for record in recovered {
-            enqueueID(record.id)
+            enqueueJob(QueuedJob(
+                recordingID: record.id,
+                mode: .resume,
+                preRunStatus: .failed,
+                preRunErrorStage: nil,
+                preRunErrorMessage: nil
+            ))
         }
     }
 
-    private func enqueueID(_ id: String) {
-        guard !queue.contains(id) else { return }
-        queue.append(id)
+    private func enqueueJob(_ job: QueuedJob) {
+        if let idx = queue.firstIndex(where: { $0.recordingID == job.recordingID }) {
+            queue[idx] = job
+            return
+        }
+        if activeJob?.recordingID == job.recordingID {
+            return
+        }
+        queue.append(job)
         if drainTask == nil {
             drainTask = Task {
                 await self.runDrainLoop()
@@ -196,9 +298,18 @@ public actor PipelineCoordinator {
     private func runDrainLoop() async {
         defer { drainTask = nil }
         while !queue.isEmpty {
-            let recordingID = queue.removeFirst()
+            let job = queue.removeFirst()
+            activeJob = job
+            activeStage = .queued
             await updateActiveCount(1)
-            await processRecording(id: recordingID)
+            let task = Task {
+                await self.processRecording(job: job)
+            }
+            activeJobTask = task
+            await task.value
+            activeJobTask = nil
+            activeJob = nil
+            cancelledRecordingIDs.remove(job.recordingID)
             await updateActiveCount(0)
         }
     }
@@ -210,7 +321,9 @@ public actor PipelineCoordinator {
 
     // MARK: - Pipeline Execution
 
-    private func processRecording(id: String) async {
+    private func processRecording(job: QueuedJob) async {
+        let id = job.recordingID
+        let mode = job.mode
         guard var record = try? await stateStore.recording(id: id) else { return }
         let displayTitle = record.title ?? URL(fileURLWithPath: record.sourcePath).deletingPathExtension().lastPathComponent
         let config: ClerkConfig
@@ -221,68 +334,126 @@ public actor PipelineCoordinator {
             return
         }
 
-        var currentStage: RecordingStatus = .decoding
-        var stagingWAVURL: URL?
-        let fileManager = FileManager.default
-        let archiveRoot = Self.resolvedArchiveRoot(config: config)
-        var workspaceDirectoryURL = Self.makeInitialWorkspaceDirectoryURL(
-            config: config,
-            record: record,
-            fallbackTitle: displayTitle
-        )
-        try? fileManager.createDirectory(at: workspaceDirectoryURL, withIntermediateDirectories: true)
-
-        // Copy original audio file into the recording workspace (never move or alter Voice Memos source)
-        let sourceURL = URL(fileURLWithPath: record.sourcePath)
-        if fileManager.fileExists(atPath: sourceURL.path) {
-            let sourceExt = sourceURL.pathExtension.isEmpty ? "m4a" : sourceURL.pathExtension
-            let sourceBase = LocalMarkdownArchive.sanitizeFilename(
-                RecordingTitleHelper.preferredFileBaseName(sourceTitle: record.title, fallbackTitle: displayTitle),
-                maxLength: 60
-            )
-            let copiedAudioURL = workspaceDirectoryURL.appendingPathComponent("\(sourceBase).\(sourceExt)")
-            if !fileManager.fileExists(atPath: copiedAudioURL.path) {
-                try? fileManager.copyItem(at: sourceURL, to: copiedAudioURL)
-            }
+        if isCancelled(id) {
+            await finalizeCancelled(job: job, title: displayTitle)
+            return
         }
 
-        var debugDirectoryURL: URL? = config.debugModeEnabled
-            ? workspaceDirectoryURL.appendingPathComponent("debug", isDirectory: true)
+        var currentStage: RecordingStatus = .decoding
+        activeStage = .queued
+        let fileManager = FileManager.default
+        let archiveRoot = Self.resolvedArchiveRoot(config: config)
+        let runID = String(UUID().uuidString.prefix(8))
+        let runStagingURL = stagingDirectory.appendingPathComponent("\(id)-\(runID)", isDirectory: true)
+        try? fileManager.createDirectory(at: runStagingURL, withIntermediateDirectories: true)
+
+        let stagingDebugDirectoryURL: URL? = config.debugModeEnabled
+            ? runStagingURL.appendingPathComponent("debug", isDirectory: true)
             : nil
-        if let debugDirectoryURL {
-            try? fileManager.createDirectory(at: debugDirectoryURL, withIntermediateDirectories: true)
+        if let stagingDebugDirectoryURL {
+            try? fileManager.createDirectory(at: stagingDebugDirectoryURL, withIntermediateDirectories: true)
         }
 
         defer {
-            if let wav = stagingWAVURL {
-                try? FileManager.default.removeItem(at: wav)
-            }
+            try? fileManager.removeItem(at: runStagingURL)
         }
 
         do {
+            if mode == .pushOnly {
+                guard let existingArtifactPath = record.artifactJSONPath,
+                      fileManager.fileExists(atPath: existingArtifactPath) else {
+                    throw PipelineError.artifactNotFound(id)
+                }
+                let data = try Data(contentsOf: URL(fileURLWithPath: existingArtifactPath))
+                let artifact = try decoder.decode(MeetingArtifact.self, from: data)
+
+                var archiveRecords: [ArchiveRecord] = []
+                let existingDeliveries = (try? await stateStore.deliveries(forRecordingID: id)) ?? []
+                if let localExisting = existingDeliveries.first(where: {
+                    $0.channelType == .archive && $0.channelID == "local_markdown" && $0.status == .success
+                }), let location = localExisting.externalURL {
+                    archiveRecords.append(ArchiveRecord(
+                        targetID: "local_markdown",
+                        title: artifact.title,
+                        location: location,
+                        externalID: localExisting.externalID
+                    ))
+                } else if let mdPath = record.localMarkdownPath, !mdPath.isEmpty {
+                    archiveRecords.append(ArchiveRecord(
+                        targetID: "local_markdown",
+                        title: artifact.title,
+                        location: mdPath
+                    ))
+                }
+
+                currentStage = .archiving
+                activeStage = .archiving
+                try await transition(recordID: id, title: artifact.title, to: .archiving, progress: 0.85)
+                let (remoteArchives, archiveFailure) = await runArchives(
+                    recordingID: id,
+                    artifact: artifact,
+                    previousLocalMarkdownPath: record.localMarkdownPath,
+                    currentWorkspaceDirectoryURL: nil,
+                    forceAll: true,
+                    excludeChannelIDs: ["local_markdown"]
+                )
+                archiveRecords.append(contentsOf: remoteArchives)
+
+                currentStage = .notifying
+                activeStage = .notifying
+                try await transition(recordID: id, title: artifact.title, to: .notifying, progress: 0.92)
+                let notifyFailure = await runNotifiers(
+                    recordingID: id,
+                    artifact: artifact,
+                    archives: archiveRecords,
+                    forceAll: true
+                )
+
+                if let archiveFailure {
+                    try await markFailed(recordID: id, title: artifact.title, stage: .archiving, error: archiveFailure)
+                    return
+                }
+                if let notifyFailure {
+                    try await markFailed(recordID: id, title: artifact.title, stage: .notifying, error: notifyFailure)
+                    return
+                }
+
+                try await transition(
+                    recordID: id,
+                    title: artifact.title,
+                    to: .done,
+                    progress: 1.0,
+                    notice: .repushed
+                )
+                return
+            }
+
             let alignedTranscript: AlignedTranscript
-            if let existingTranscriptPath = record.transcriptJSONPath,
-               FileManager.default.fileExists(atPath: existingTranscriptPath) {
+            let canReuseTranscript = mode != .fullFresh
+            if canReuseTranscript,
+               let existingTranscriptPath = record.transcriptJSONPath,
+               fileManager.fileExists(atPath: existingTranscriptPath) {
                 let data = try Data(contentsOf: URL(fileURLWithPath: existingTranscriptPath))
                 alignedTranscript = try decoder.decode(AlignedTranscript.self, from: data)
             } else {
-                // 1. Decoding
+                // 1. Decoding (into isolated run staging directory)
                 currentStage = .decoding
+                activeStage = .decoding
                 try await transition(recordID: id, title: displayTitle, to: .decoding, progress: 0.15, incrementAttempt: true)
                 let sourceURL = URL(fileURLWithPath: record.sourcePath)
-                guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+                guard fileManager.fileExists(atPath: sourceURL.path) else {
                     throw PipelineError.missingSourceFile(sourceURL.path)
                 }
-                try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-                let wavURL = stagingDirectory.appendingPathComponent("\(id).wav")
-                stagingWAVURL = wavURL
+                let wavURL = runStagingURL.appendingPathComponent("\(id).wav")
 
                 let duration = try await normalizer.normalize(sourceURL: sourceURL, outputURL: wavURL)
+                try checkCancelled(id)
                 try await stateStore.updateMetadata(recordingID: id, durationSeconds: duration)
                 record = try await stateStore.recording(id: id) ?? record
 
                 // 2. Worker: Transcribing + Diarizing + Aligning
                 currentStage = .transcribing
+                activeStage = .transcribing
                 try await transition(recordID: id, title: displayTitle, to: .transcribing, progress: 0.25)
 
                 let shouldDiarize = config.diarizationEnabled &&
@@ -303,15 +474,17 @@ public actor PipelineCoordinator {
                         minDurationSeconds: config.shortRecordingDiarizationThresholdSeconds
                     ),
                     alignment: "timestamp_overlap",
-                    debugOutputDirectory: debugDirectoryURL?.path
+                    debugOutputDirectory: stagingDebugDirectoryURL?.path
                 )
 
                 var completedTranscript: AlignedTranscript?
                 for try await event in workerClient.runJob(request) {
+                    try checkCancelled(id)
                     switch event {
                     case let .progress(stage, progress):
                         let mappedStatus = mapWorkerStage(stage)
                         currentStage = mappedStatus
+                        activeStage = mappedStatus
                         try await transition(
                             recordID: id,
                             title: displayTitle,
@@ -321,33 +494,50 @@ public actor PipelineCoordinator {
                     case let .completed(result):
                         completedTranscript = result
                     case let .failed(stage, message):
+                        if isCancelled(id) {
+                            throw CancellationError()
+                        }
                         throw PipelineError.workerFailed(stage: stage, message: message)
                     }
                 }
 
+                try checkCancelled(id)
                 guard let transcript = completedTranscript else {
                     throw PipelineError.workerCompletedWithoutResult
                 }
                 alignedTranscript = transcript
 
-                try FileManager.default.createDirectory(at: artifactsDirectory, withIntermediateDirectories: true)
-                let transcriptURL = artifactsDirectory.appendingPathComponent("\(id).transcript.json")
-                try encoder.encode(alignedTranscript).write(to: transcriptURL, options: .atomic)
-                try await stateStore.updateMetadata(recordingID: id, transcriptJSONPath: transcriptURL.path)
+                // Atomically commit transcript.json so even if user cancels during AI summary, local ASR work is preserved
+                let stagedTranscriptURL = runStagingURL.appendingPathComponent("transcript.json")
+                try encoder.encode(alignedTranscript).write(to: stagedTranscriptURL, options: .atomic)
+                try fileManager.createDirectory(at: artifactsDirectory, withIntermediateDirectories: true)
+                let finalTranscriptURL = artifactsDirectory.appendingPathComponent("\(id).transcript.json")
+                if fileManager.fileExists(atPath: finalTranscriptURL.path) {
+                    try fileManager.removeItem(at: finalTranscriptURL)
+                }
+                try fileManager.moveItem(at: stagedTranscriptURL, to: finalTranscriptURL)
+                try await stateStore.updateMetadata(recordingID: id, transcriptJSONPath: finalTranscriptURL.path)
             }
+
+            try checkCancelled(id)
 
             // 3. Summarizing
             let previousLocalMarkdownPath = record.localMarkdownPath
+            let canReuseArtifact = (mode == .resume)
             let artifact: MeetingArtifact
-            if let existingArtifactPath = record.artifactJSONPath,
-               FileManager.default.fileExists(atPath: existingArtifactPath) {
+            let didRegenerateArtifact: Bool
+            if canReuseArtifact,
+               let existingArtifactPath = record.artifactJSONPath,
+               fileManager.fileExists(atPath: existingArtifactPath) {
                 let data = try Data(contentsOf: URL(fileURLWithPath: existingArtifactPath))
                 artifact = try decoder.decode(MeetingArtifact.self, from: data)
+                didRegenerateArtifact = false
                 if record.summaryTitle != artifact.title {
                     try? await stateStore.updateMetadata(recordingID: id, summaryTitle: artifact.title)
                 }
             } else {
                 currentStage = .summarizing
+                activeStage = .summarizing
                 try await transition(recordID: id, title: displayTitle, to: .summarizing, progress: 0.75)
 
                 let context = RecordingContext(
@@ -356,41 +546,33 @@ public actor PipelineCoordinator {
                     recordedAt: record.recordedAt,
                     duration: alignedTranscript.duration,
                     sourceID: record.sourceID,
-                    debugOutputDirectory: debugDirectoryURL?.path
+                    debugOutputDirectory: stagingDebugDirectoryURL?.path
                 )
                 artifact = try await postProcessor.process(transcript: alignedTranscript, context: context)
+                try checkCancelled(id)
+                didRegenerateArtifact = true
 
-                try FileManager.default.createDirectory(at: artifactsDirectory, withIntermediateDirectories: true)
-                let artifactURL = artifactsDirectory.appendingPathComponent("\(id).artifact.json")
-                try encoder.encode(artifact).write(to: artifactURL, options: .atomic)
+                // Stage artifact.json first
+                let stagedArtifactURL = runStagingURL.appendingPathComponent("artifact.json")
+                try encoder.encode(artifact).write(to: stagedArtifactURL, options: .atomic)
 
-                // Promote workspace directory to final summary-title folder before writing final logs & archives
-                let preferredTitle = RecordingTitleHelper.preferredArchiveTitle(
-                    summaryTitle: artifact.title,
-                    sourceTitle: artifact.sourceTitle,
-                    recordedAt: artifact.recordedAt
-                )
-                let finalWorkspaceURL = LocalMarkdownArchive.workspaceDirectoryURL(
-                    baseDirectory: archiveRoot,
-                    archiveTitle: preferredTitle,
-                    recordedAt: artifact.recordedAt
-                )
-                if workspaceDirectoryURL.standardizedFileURL.path != finalWorkspaceURL.standardizedFileURL.path {
-                    Self.moveOrMergeWorkspace(from: workspaceDirectoryURL, to: finalWorkspaceURL)
-                    workspaceDirectoryURL = finalWorkspaceURL
-                    if config.debugModeEnabled {
-                        debugDirectoryURL = finalWorkspaceURL.appendingPathComponent("debug", isDirectory: true)
-                    }
-                }
-
-                if let debugDirectoryURL {
-                    try? fileManager.createDirectory(at: debugDirectoryURL, withIntermediateDirectories: true)
+                if let stagingDebugDirectoryURL {
+                    try? fileManager.createDirectory(at: stagingDebugDirectoryURL, withIntermediateDirectories: true)
                     try? Self.formatFinalArtifactDebugLog(artifact).write(
-                        to: debugDirectoryURL.appendingPathComponent("06_final_artifact.log"),
+                        to: stagingDebugDirectoryURL.appendingPathComponent("06_final_artifact.log"),
                         atomically: true,
                         encoding: .utf8
                     )
                 }
+
+                // Atomic commit of artifact.json
+                try fileManager.createDirectory(at: artifactsDirectory, withIntermediateDirectories: true)
+                let finalArtifactURL = artifactsDirectory.appendingPathComponent("\(id).artifact.json")
+                if fileManager.fileExists(atPath: finalArtifactURL.path) {
+                    try? fileManager.removeItem(at: finalArtifactURL)
+                }
+                try fileManager.moveItem(at: stagedArtifactURL, to: finalArtifactURL)
+
                 let updatedTitle: String? = RecordingTitleHelper.isMachineGeneratedTitle(record.title)
                     ? artifact.title
                     : nil
@@ -399,24 +581,98 @@ public actor PipelineCoordinator {
                     title: updatedTitle,
                     summaryTitle: artifact.title,
                     durationSeconds: artifact.duration,
-                    artifactJSONPath: artifactURL.path
+                    artifactJSONPath: finalArtifactURL.path
                 )
             }
 
-            // 4. Archiving (independent per-channel deliveries)
+            // Prepare final workspace directory only after cancel-free commit point
+            let preferredTitle = RecordingTitleHelper.preferredArchiveTitle(
+                summaryTitle: artifact.title,
+                sourceTitle: artifact.sourceTitle,
+                recordedAt: artifact.recordedAt
+            )
+            let finalWorkspaceURL = LocalMarkdownArchive.workspaceDirectoryURL(
+                baseDirectory: archiveRoot,
+                archiveTitle: preferredTitle,
+                recordedAt: artifact.recordedAt
+            )
+            try? fileManager.createDirectory(at: finalWorkspaceURL, withIntermediateDirectories: true)
+
+            // Copy original audio file into the recording workspace if not already present
+            let sourceURL = URL(fileURLWithPath: record.sourcePath)
+            if fileManager.fileExists(atPath: sourceURL.path) {
+                let sourceExt = sourceURL.pathExtension.isEmpty ? "m4a" : sourceURL.pathExtension
+                let sourceBase = LocalMarkdownArchive.sanitizeFilename(
+                    RecordingTitleHelper.preferredFileBaseName(sourceTitle: record.title, fallbackTitle: displayTitle),
+                    maxLength: 60
+                )
+                let copiedAudioURL = finalWorkspaceURL.appendingPathComponent("\(sourceBase).\(sourceExt)")
+                if !fileManager.fileExists(atPath: copiedAudioURL.path) {
+                    try? fileManager.copyItem(at: sourceURL, to: copiedAudioURL)
+                }
+            }
+
+            // If there was an existing workspace with a different name, move/merge debug & audio cleanly
+            if let existingPath = previousLocalMarkdownPath,
+               let oldWorkspace = LocalMarkdownArchive.workspaceDirectoryURL(forSummaryPath: existingPath),
+               oldWorkspace.standardizedFileURL.path != finalWorkspaceURL.standardizedFileURL.path,
+               fileManager.fileExists(atPath: oldWorkspace.path) {
+                Self.moveOrMergeWorkspace(from: oldWorkspace, to: finalWorkspaceURL)
+            }
+
+            // Move staged debug logs into final workspace debug folder
+            if let stagingDebugDirectoryURL, fileManager.fileExists(atPath: stagingDebugDirectoryURL.path) {
+                let finalDebugURL = finalWorkspaceURL.appendingPathComponent("debug", isDirectory: true)
+                Self.moveOrMergeWorkspace(from: stagingDebugDirectoryURL, to: finalDebugURL)
+            }
+
+            // 4. Archiving
             currentStage = .archiving
+            activeStage = .archiving
             try await transition(recordID: id, title: artifact.title, to: .archiving, progress: 0.85)
+
+            if mode == .resummarize {
+                let (_, archiveFailure) = await runArchives(
+                    recordingID: id,
+                    artifact: artifact,
+                    previousLocalMarkdownPath: previousLocalMarkdownPath,
+                    currentWorkspaceDirectoryURL: finalWorkspaceURL,
+                    forceAll: true,
+                    onlyChannelIDs: ["local_markdown"]
+                )
+                if let archiveFailure {
+                    try await markFailed(recordID: id, title: artifact.title, stage: .archiving, error: archiveFailure)
+                    return
+                }
+                try await transition(
+                    recordID: id,
+                    title: artifact.title,
+                    to: .done,
+                    progress: 1.0,
+                    notice: .resummarizedLocalOnly
+                )
+                return
+            }
+
+            let forceRemoteDeliveries = (mode == .fullFresh) || didRegenerateArtifact && (mode == .fullFresh)
             let (archiveRecords, archiveFailure) = await runArchives(
                 recordingID: id,
                 artifact: artifact,
                 previousLocalMarkdownPath: previousLocalMarkdownPath,
-                currentWorkspaceDirectoryURL: workspaceDirectoryURL
+                currentWorkspaceDirectoryURL: finalWorkspaceURL,
+                forceAll: forceRemoteDeliveries
             )
 
             // 5. Notifying (independent per-channel deliveries)
             currentStage = .notifying
+            activeStage = .notifying
             try await transition(recordID: id, title: artifact.title, to: .notifying, progress: 0.92)
-            let notifyFailure = await runNotifiers(recordingID: id, artifact: artifact, archives: archiveRecords)
+            let notifyFailure = await runNotifiers(
+                recordingID: id,
+                artifact: artifact,
+                archives: archiveRecords,
+                forceAll: forceRemoteDeliveries
+            )
 
             if let archiveFailure {
                 try await markFailed(recordID: id, title: artifact.title, stage: .archiving, error: archiveFailure)
@@ -428,8 +684,70 @@ public actor PipelineCoordinator {
             }
 
             try await transition(recordID: id, title: artifact.title, to: .done, progress: 1.0)
+        } catch is CancellationError {
+            await finalizeCancelled(job: job, title: displayTitle)
         } catch {
-            try? await markFailed(recordID: id, title: displayTitle, stage: currentStage, error: error)
+            if isCancelled(id) {
+                await finalizeCancelled(job: job, title: displayTitle)
+            } else {
+                try? await markFailed(recordID: id, title: displayTitle, stage: currentStage, error: error)
+            }
+        }
+    }
+
+    private func isCancelled(_ recordingID: String) -> Bool {
+        Task.isCancelled || cancelledRecordingIDs.contains(recordingID)
+    }
+
+    private func checkCancelled(_ recordingID: String) throws {
+        if isCancelled(recordingID) {
+            throw CancellationError()
+        }
+    }
+
+    private func finalizeCancelled(job: QueuedJob, title: String) async {
+        let id = job.recordingID
+        if job.preRunStatus == .done {
+            try? await stateStore.updateStatus(
+                recordingID: id,
+                status: .done,
+                errorStage: nil,
+                errorMessage: nil
+            )
+            publish(PipelineProgressSnapshot(
+                recordingID: id,
+                title: title,
+                status: .done,
+                stageProgress: 1.0,
+                notice: .restoredPrevious
+            ))
+        } else if job.preRunStatus == .failed {
+            try? await stateStore.updateStatus(
+                recordingID: id,
+                status: .failed,
+                errorStage: job.preRunErrorStage,
+                errorMessage: job.preRunErrorMessage
+            )
+            publish(PipelineProgressSnapshot(
+                recordingID: id,
+                title: title,
+                status: .failed,
+                stageProgress: 0,
+                message: job.preRunErrorMessage
+            ))
+        } else {
+            try? await stateStore.updateStatus(
+                recordingID: id,
+                status: .cancelled,
+                errorStage: nil,
+                errorMessage: nil
+            )
+            publish(PipelineProgressSnapshot(
+                recordingID: id,
+                title: title,
+                status: .cancelled,
+                stageProgress: 0
+            ))
         }
     }
 
@@ -437,16 +755,26 @@ public actor PipelineCoordinator {
         recordingID: String,
         artifact: MeetingArtifact,
         previousLocalMarkdownPath: String?,
-        currentWorkspaceDirectoryURL: URL
+        currentWorkspaceDirectoryURL: URL?,
+        forceAll: Bool = false,
+        onlyChannelIDs: Set<String>? = nil,
+        excludeChannelIDs: Set<String> = []
     ) async -> (records: [ArchiveRecord], firstError: Error?) {
         let existingDeliveries = (try? await stateStore.deliveries(forRecordingID: recordingID)) ?? []
         var archiveRecords: [ArchiveRecord] = []
         var firstError: Error?
 
         for target in archiveTargets {
-            if let existing = existingDeliveries.first(where: {
-                $0.channelType == .archive && $0.channelID == target.id && $0.status == .success
-            }), let location = existing.externalURL {
+            if let onlyChannelIDs, !onlyChannelIDs.contains(target.id) {
+                continue
+            }
+            if excludeChannelIDs.contains(target.id) {
+                continue
+            }
+            if !forceAll,
+               let existing = existingDeliveries.first(where: {
+                   $0.channelType == .archive && $0.channelID == target.id && $0.status == .success
+               }), let location = existing.externalURL {
                 archiveRecords.append(ArchiveRecord(
                     targetID: target.id,
                     title: artifact.title,
@@ -474,7 +802,7 @@ public actor PipelineCoordinator {
                        !previous.isEmpty,
                        previous != record.location {
                         let newWorkspacePath = LocalMarkdownArchive.workspaceDirectoryURL(forSummaryPath: record.location)?.standardizedFileURL.path
-                            ?? currentWorkspaceDirectoryURL.standardizedFileURL.path
+                            ?? currentWorkspaceDirectoryURL?.standardizedFileURL.path
                         if let oldWorkspace = LocalMarkdownArchive.workspaceDirectoryURL(forSummaryPath: previous),
                            oldWorkspace.standardizedFileURL.path != newWorkspacePath,
                            FileManager.default.fileExists(atPath: oldWorkspace.path) {
@@ -503,15 +831,17 @@ public actor PipelineCoordinator {
     private func runNotifiers(
         recordingID: String,
         artifact: MeetingArtifact,
-        archives: [ArchiveRecord]
+        archives: [ArchiveRecord],
+        forceAll: Bool = false
     ) async -> Error? {
         let existingDeliveries = (try? await stateStore.deliveries(forRecordingID: recordingID)) ?? []
         var firstError: Error?
 
         for notifier in notifiers {
-            if existingDeliveries.contains(where: {
-                $0.channelType == .notifier && $0.channelID == notifier.id && $0.status == .success
-            }) {
+            if !forceAll,
+               existingDeliveries.contains(where: {
+                   $0.channelType == .notifier && $0.channelID == notifier.id && $0.status == .success
+               }) {
                 continue
             }
 
@@ -545,7 +875,8 @@ public actor PipelineCoordinator {
         title: String,
         to status: RecordingStatus,
         progress: Double,
-        incrementAttempt: Bool = false
+        incrementAttempt: Bool = false,
+        notice: PipelineNoticeKind? = nil
     ) async throws {
         try await stateStore.updateStatus(
             recordingID: recordID,
@@ -558,7 +889,8 @@ public actor PipelineCoordinator {
             recordingID: recordID,
             title: title,
             status: status,
-            stageProgress: progress
+            stageProgress: progress,
+            notice: notice
         ))
     }
 

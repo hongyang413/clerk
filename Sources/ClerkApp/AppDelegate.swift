@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let viewModel = AppViewModel()
 
     private var statusItem: NSStatusItem?
+    private var statusPopover: NSPopover?
     private var mainWindow: NSWindow?
     private var lastForegroundRescanAt: Date = .distantPast
 
@@ -59,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showMainWindow() {
+        closeStatusPopover()
         NSApp.setActivationPolicy(.regular)
         if let icon = AppIconProvider.loadNSImage() {
             NSApp.applicationIconImage = icon
@@ -93,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func quitApp() {
+        closeStatusPopover()
         NSApp.keyWindow?.makeFirstResponder(nil)
         Task {
             await viewModel.flushAutoSave()
@@ -111,7 +114,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         statusItem = item
+        setupStatusPopover()
         syncStatusItemAppearance()
+    }
+
+    private func setupStatusPopover() {
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(
+            rootView: StatusBarPopoverView(
+                viewModel: viewModel,
+                onOpenMainWindow: { [weak self] in
+                    self?.showMainWindow()
+                },
+                onClosePopover: { [weak self] in
+                    self?.closeStatusPopover()
+                },
+                onQuit: { [weak self] in
+                    self?.quitApp()
+                }
+            )
+        )
+        statusPopover = popover
+    }
+
+    private func toggleStatusPopover() {
+        guard let popover = statusPopover, let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    private func closeStatusPopover() {
+        if let popover = statusPopover, popover.isShown {
+            popover.performClose(nil)
+        }
     }
 
     @objc
@@ -121,9 +161,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
 
         if isRightClick {
+            closeStatusPopover()
             showContextMenu()
         } else {
-            toggleMainWindow()
+            toggleStatusPopover()
         }
     }
 

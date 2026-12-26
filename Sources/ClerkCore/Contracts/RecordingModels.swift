@@ -15,6 +15,20 @@ public enum RecordingStatus: String, Codable, Sendable, CaseIterable {
     case notifying
     case done
     case failed
+    case cancelled
+}
+
+public enum RequeueMode: String, Codable, Sendable, Equatable {
+    case resume
+    case resummarize
+    case fullFresh
+    case pushOnly
+}
+
+public enum PipelineNoticeKind: Sendable, Equatable {
+    case restoredPrevious
+    case resummarizedLocalOnly
+    case repushed
 }
 
 public enum DeliveryChannelType: String, Codable, Sendable, CaseIterable {
@@ -129,6 +143,7 @@ public struct PipelineProgressSnapshot: Sendable, Equatable {
     public let status: RecordingStatus
     public let stageProgress: Double
     public let message: String?
+    public let notice: PipelineNoticeKind?
     public let updatedAt: Date
 
     public init(
@@ -137,6 +152,7 @@ public struct PipelineProgressSnapshot: Sendable, Equatable {
         status: RecordingStatus,
         stageProgress: Double = 0,
         message: String? = nil,
+        notice: PipelineNoticeKind? = nil,
         updatedAt: Date = Date()
     ) {
         self.recordingID = recordingID
@@ -144,6 +160,7 @@ public struct PipelineProgressSnapshot: Sendable, Equatable {
         self.status = status
         self.stageProgress = stageProgress
         self.message = message
+        self.notice = notice
         self.updatedAt = updatedAt
     }
 }

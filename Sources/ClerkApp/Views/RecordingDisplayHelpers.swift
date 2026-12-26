@@ -25,6 +25,7 @@ enum RecordingDisplay {
         case .notifying: return "推送通知中"
         case .done: return "已完成"
         case .failed: return "失败"
+        case .cancelled: return "已取消"
         }
     }
 
@@ -33,7 +34,7 @@ enum RecordingDisplay {
         case .discovered, .stabilizing, .queued, .decoding, .transcribing,
              .diarizing, .aligning, .summarizing, .archiving, .notifying:
             return true
-        case .ignoredExisting, .hidden, .done, .failed:
+        case .ignoredExisting, .hidden, .done, .failed, .cancelled:
             return false
         }
     }
@@ -44,7 +45,7 @@ enum RecordingDisplay {
             return .green
         case .failed:
             return .red
-        case .ignoredExisting, .hidden:
+        case .ignoredExisting, .hidden, .cancelled:
             return .secondary
         default:
             return .accentColor
@@ -59,6 +60,8 @@ enum RecordingDisplay {
             return ("已处理 · 成功", .green)
         case .failed:
             return ("已处理 · 失败", .red)
+        case .cancelled:
+            return ("已取消", .secondary)
         case .hidden:
             return ("已隐藏", .secondary)
         default:

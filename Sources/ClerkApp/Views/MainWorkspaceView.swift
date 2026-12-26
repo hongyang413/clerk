@@ -52,6 +52,10 @@ struct MainWorkspaceView: View {
 
     private func sidebarNavButton(for section: MainSection) -> some View {
         let isSelected = viewModel.selectedSection == section
+        let showBadge = section == .recordings && viewModel.attentionRecordingCount > 0
+        let hasFailures = viewModel.hasAttentionFailures
+        let badgeColor: Color = hasFailures ? .red : .accentColor
+
         return Button {
             viewModel.selectedSection = section
         } label: {
@@ -63,22 +67,39 @@ struct MainWorkspaceView: View {
 
                 Text(section.title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                    .foregroundStyle(Color.primary)
                     .lineLimit(1)
 
                 Spacer()
 
-                if section == .recordings, viewModel.attentionRecordingCount > 0 {
+                if showBadge && !hasFailures {
                     Text("\(viewModel.attentionRecordingCount)")
                         .font(.caption2.bold())
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.18), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
+                        .background(badgeColor.opacity(0.18), in: Capsule())
+                        .foregroundStyle(badgeColor)
                 }
             }
         }
         .buttonStyle(.clerkSidebarNav(isSelected: isSelected))
+        .overlay(alignment: .trailing) {
+            if showBadge && hasFailures {
+                Button {
+                    viewModel.openFailedRecordingsFilter()
+                } label: {
+                    Text("\(viewModel.attentionRecordingCount)")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(badgeColor.opacity(0.18), in: Capsule())
+                        .foregroundStyle(badgeColor)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 10)
+                .help("查看失败录音")
+            }
+        }
     }
 
     private var sidebarStatusCard: some View {
@@ -154,34 +175,18 @@ struct MainWorkspaceView: View {
                 Divider()
                     .opacity(0.6)
 
-                HStack(spacing: 6) {
-                    Button {
-                        Task { await viewModel.togglePauseWatching() }
-                    } label: {
-                        Label(
-                            viewModel.isPaused ? "恢复监听" : "暂停监听",
-                            systemImage: viewModel.isPaused ? "play.fill" : "pause.fill"
-                        )
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.clerkSecondary)
-                    .controlSize(.small)
-                    .disabled(!viewModel.hasFullDiskAccess)
-
-                    Button {
-                        Task { await viewModel.manualRescan() }
-                    } label: {
-                        if viewModel.isRescanning {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .buttonStyle(.clerkSecondary(isIconOnly: true))
-                    .controlSize(.small)
-                    .help("立即扫描语音备忘录")
-                    .disabled(!viewModel.hasFullDiskAccess || viewModel.isRescanning)
+                Button {
+                    Task { await viewModel.togglePauseWatching() }
+                } label: {
+                    Label(
+                        viewModel.isPaused ? "恢复监听" : "暂停监听",
+                        systemImage: viewModel.isPaused ? "play.fill" : "pause.fill"
+                    )
+                    .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.clerkSecondary)
+                .controlSize(.small)
+                .disabled(!viewModel.hasFullDiskAccess)
             }
             .padding(10)
             .background(
@@ -333,22 +338,14 @@ struct MainWorkspaceView: View {
         }
         .navigationTitle(viewModel.selectedSection.title)
         .toolbar {
-            ToolbarItem(placement: .automatic) {
-                if viewModel.selectedSection != .recordings {
-                    saveStatusBadge
+            if viewModel.selectedSection != .recordings,
+               case let .failed(reason) = viewModel.saveStatus {
+                ToolbarItem(placement: .automatic) {
+                    Label("保存失败: \(reason)", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private var saveStatusBadge: some View {
-        if case let .failed(reason) = viewModel.saveStatus {
-            Label("保存失败: \(reason)", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(.red)
-        } else {
-            EmptyView()
         }
     }
 
@@ -407,6 +404,5 @@ private struct SidebarStatusLinkButtonBody: View {
                 isHovered = hovering
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
-            .pointingHandCursor()
     }
 }

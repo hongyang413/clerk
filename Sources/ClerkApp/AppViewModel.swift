@@ -289,12 +289,43 @@ public final class AppViewModel {
     public var baselineInitialized: Bool = false
     public var baselineCount: Int = 0
 
+    public struct InlineToast: Equatable, Identifiable {
+        public enum Action: Equatable {
+            case pushToFeishu(recordingID: String)
+            case openFeishuDoc(recordingID: String)
+        }
+
+        public let id = UUID()
+        public let message: String
+        public let action: Action?
+    }
+
     public var activeProgress: PipelineProgressSnapshot?
+    public var toastNotice: InlineToast?
+    private var toastDismissTask: Task<Void, Never>?
+    public var popoverStatusNotice: String?
+    private var popoverNoticeTask: Task<Void, Never>?
     public var recentRecordings: [RecordingRecord] = []
     public var allRecordings: [RecordingRecord] = []
     public var hiddenRecordingCount: Int = 0
     public var deliveriesByRecordingID: [String: [DeliveryRecord]] = [:]
     public var aiSummaryAvailableByRecordingID: [String: Bool] = [:]
+
+    public var queuedRecordingCount: Int {
+        allRecordings.filter { $0.status == .queued }.count
+    }
+
+    public var isAIConfiguredForResummarize: Bool {
+        hasCompleteAICredentials
+    }
+
+    public var isFeishuConfiguredForPush: Bool {
+        guard config.feishu.enabled else { return false }
+        let hasAppCreds = !config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasWebhook = !config.feishu.webhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasAppCreds || hasWebhook
+    }
 
     public var modelStatus: WorkerModelStatus = WorkerModelStatus(ready: false, models: [:])
     public var modelDownloadProgress: [String: Double] = [:]
@@ -440,6 +471,19 @@ public final class AppViewModel {
                 || RecordingDisplay.isInProgress(record.status)
                 || hasFailedDelivery(for: record.id)
         }.count
+    }
+
+    public var hasAttentionFailures: Bool {
+        allRecordings.contains { record in
+            record.status == .failed || hasFailedDelivery(for: record.id)
+        }
+    }
+
+    public var focusFailedRecordingsRequestID: Int = 0
+
+    public func openFailedRecordingsFilter() {
+        selectedSection = .recordings
+        focusFailedRecordingsRequestID &+= 1
     }
 
     public var appStatus: AppStatus {
@@ -974,6 +1018,61 @@ public final class AppViewModel {
             await refreshRecordings()
         } catch {
             lastError = "入队处理失败: \(error.localizedDescription)"
+        }
+    }
+
+    public func resummarizeRecording(id: String) async {
+        guard let coordinator else { return }
+        do {
+            try await coordinator.resummarize(recordingID: id)
+            lastError = nil
+            await refreshRecordings()
+        } catch {
+            lastError = "重新生成 AI 总结失败: \(error.localizedDescription)"
+        }
+    }
+
+    public func repushRecording(id: String) async {
+        guard let coordinator else { return }
+        do {
+            try await coordinator.repush(recordingID: id)
+            lastError = nil
+            await refreshRecordings()
+        } catch {
+            lastError = "重新推送失败: \(error.localizedDescription)"
+        }
+    }
+
+    public func cancelRecording(id: String) async {
+        guard let coordinator else { return }
+        _ = await coordinator.cancelRecording(id: id)
+        await refreshRecordings()
+    }
+
+    public func showToast(_ message: String, action: InlineToast.Action? = nil, durationSeconds: Double = 3.0) {
+        toastDismissTask?.cancel()
+        toastNotice = InlineToast(message: message, action: action)
+        toastDismissTask = Task { @MainActor [weak self] in
+            let nanos = UInt64(max(1.0, durationSeconds) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.toastNotice = nil
+        }
+    }
+
+    public func dismissToast() {
+        toastDismissTask?.cancel()
+        toastNotice = nil
+    }
+
+    private func showPopoverNotice(_ message: String, durationSeconds: Double = 2.2) {
+        popoverNoticeTask?.cancel()
+        popoverStatusNotice = message
+        popoverNoticeTask = Task { @MainActor [weak self] in
+            let nanos = UInt64(max(1.0, durationSeconds) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.popoverStatusNotice = nil
         }
     }
 
@@ -1769,15 +1868,47 @@ public final class AppViewModel {
     private func handleProgress(_ snapshot: PipelineProgressSnapshot) async {
         switch snapshot.status {
         case .done:
-            activeProgress = nil
+            if activeProgress?.recordingID == snapshot.recordingID {
+                activeProgress = nil
+            }
             lastError = nil
+            await refreshRecordings()
+            if let notice = snapshot.notice {
+                switch notice {
+                case .restoredPrevious:
+                    showToast("已取消，原结果未受影响")
+                    showPopoverNotice("已取消，原结果未受影响")
+                case .resummarizedLocalOnly:
+                    showToast(
+                        "总结已更新，未自动推送",
+                        action: isFeishuConfiguredForPush ? .pushToFeishu(recordingID: snapshot.recordingID) : nil,
+                        durationSeconds: 4.5
+                    )
+                case .repushed:
+                    showToast(
+                        "已推送到飞书",
+                        action: pushDocURL(for: snapshot.recordingID) != nil ? .openFeishuDoc(recordingID: snapshot.recordingID) : nil,
+                        durationSeconds: 4.0
+                    )
+                }
+            }
+            if pendingPipelineRebuild {
+                pendingPipelineRebuild = false
+                await rebuildPipeline()
+            }
+        case .cancelled:
+            if activeProgress?.recordingID == snapshot.recordingID {
+                activeProgress = nil
+            }
             await refreshRecordings()
             if pendingPipelineRebuild {
                 pendingPipelineRebuild = false
                 await rebuildPipeline()
             }
         case .failed:
-            activeProgress = nil
+            if activeProgress?.recordingID == snapshot.recordingID {
+                activeProgress = nil
+            }
             lastError = snapshot.message ?? "处理失败"
             await refreshRecordings()
             if pendingPipelineRebuild {

@@ -131,7 +131,7 @@ struct GeneralSettingsView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 52, height: 52)
                     VStack(alignment: .leading, spacing: 3) {
-                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
+                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
                         Text("Clerk（书记员）")
                             .font(.headline)
                         Text("v\(appVersion) · Pure Swift · Native macOS 14+")
@@ -693,8 +693,10 @@ struct PushSettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            providerTabBar
-            Divider()
+            if PushProvider.allCases.count > 1 {
+                providerTabBar
+                Divider()
+            }
 
             Form {
                 switch selectedProvider {

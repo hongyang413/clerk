@@ -176,7 +176,6 @@ private struct ClerkPrimaryButtonBody: View {
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-            .pointingHandCursor()
     }
 }
 
@@ -293,7 +292,6 @@ private struct ClerkSecondaryButtonBody: View {
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-            .pointingHandCursor()
     }
 }
 
@@ -338,7 +336,6 @@ private struct ClerkSubtleIconButtonBody: View {
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-            .pointingHandCursor()
     }
 }
 
@@ -445,11 +442,10 @@ private struct ClerkSelectableTabButtonBody: View {
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-            .pointingHandCursor()
     }
 }
 
-// MARK: - Sidebar Navigation Button Style (Option A: Soft Accent Pill)
+// MARK: - Sidebar Navigation Button Style (Native Neutral Selection)
 
 struct ClerkSidebarNavButtonStyle: ButtonStyle {
     let isSelected: Bool
@@ -473,38 +469,32 @@ private struct ClerkSidebarNavButtonBody: View {
     private var fillColor: Color {
         if isEnabled && configuration.isPressed {
             return isSelected
-                ? Color.accentColor.opacity(0.22)
+                ? Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.12)
                 : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10)
         }
         if isSelected {
-            return Color.accentColor.opacity(showHover ? 0.18 : 0.14)
+            return Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.08)
         }
         if showHover {
-            return Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06)
+            return Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05)
         }
         return .clear
-    }
-
-    private var borderColor: Color {
-        isSelected ? Color.accentColor.opacity(0.24) : .clear
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         configuration.label
-            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+            .foregroundStyle(Color.primary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(shape.fill(fillColor))
-            .overlay(shape.stroke(borderColor, lineWidth: 0.75))
             .contentShape(shape)
             .onHover { hovering in
                 isHovered = hovering
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-            .pointingHandCursor()
     }
 }
 
@@ -532,10 +522,7 @@ struct ClerkSegmentedControl<Option: Hashable & Identifiable>: View {
         }
         .padding(2)
         .background(
-            trackShape.fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06))
-        )
-        .overlay(
-            trackShape.stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+            trackShape.fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
         )
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -561,14 +548,16 @@ private struct ClerkSegmentButtonBody: View {
     }
 
     private var fillColor: Color {
-        if isEnabled && configuration.isPressed {
-            return isSelected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.10)
-        }
         if isSelected {
-            return Color.accentColor.opacity(showHover ? 0.18 : 0.14)
+            return colorScheme == .dark
+                ? Color.white.opacity(configuration.isPressed ? 0.22 : 0.18)
+                : Color(nsColor: .controlBackgroundColor)
+        }
+        if isEnabled && configuration.isPressed {
+            return Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09)
         }
         if showHover {
-            return Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06)
+            return Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.045)
         }
         return .clear
     }
@@ -577,13 +566,18 @@ private struct ClerkSegmentButtonBody: View {
         let shape = RoundedRectangle(cornerRadius: 5.5, style: .continuous)
         configuration.label
             .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-            .foregroundStyle(isSelected ? Color.accentColor : (showHover ? Color.primary : Color.secondary))
+            .foregroundStyle(isSelected ? Color.primary : (showHover ? Color.primary : Color.secondary))
             .padding(.horizontal, 10)
             .padding(.vertical, 3.5)
             .frame(minHeight: 22)
             .background(shape.fill(fillColor))
-            .overlay(
-                shape.stroke(isSelected ? Color.accentColor.opacity(0.28) : Color.clear, lineWidth: 0.75)
+            .shadow(
+                color: isSelected
+                    ? Color.black.opacity(colorScheme == .dark ? 0.25 : 0.10)
+                    : Color.clear,
+                radius: 1,
+                x: 0,
+                y: 0.5
             )
             .contentShape(shape)
             .onHover { hovering in
@@ -591,7 +585,6 @@ private struct ClerkSegmentButtonBody: View {
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-            .pointingHandCursor()
     }
 }
 
@@ -612,9 +605,13 @@ private struct ClerkSelectableCardModifier: ViewModifier {
             return Color.accentColor.opacity(showHover ? 0.12 : 0.08)
         }
         if showHover {
-            return Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06)
+            return colorScheme == .dark
+                ? Color.white.opacity(0.08)
+                : Color.primary.opacity(0.04)
         }
-        return Color.primary.opacity(0.035)
+        return colorScheme == .dark
+            ? Color.white.opacity(0.05)
+            : Color(nsColor: .controlBackgroundColor)
     }
 
     private var strokeColor: Color {
@@ -622,9 +619,9 @@ private struct ClerkSelectableCardModifier: ViewModifier {
             return Color.accentColor.opacity(showHover ? 0.80 : 0.60)
         }
         if showHover {
-            return Color.primary.opacity(colorScheme == .dark ? 0.20 : 0.16)
+            return Color.primary.opacity(colorScheme == .dark ? 0.20 : 0.14)
         }
-        return Color.primary.opacity(0.06)
+        return Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08)
     }
 
     func body(content: Content) -> some View {
@@ -632,14 +629,21 @@ private struct ClerkSelectableCardModifier: ViewModifier {
         content
             .background(fillColor, in: shape)
             .overlay(
-                shape.strokeBorder(strokeColor, lineWidth: isSelected ? 1.5 : 1)
+                shape.strokeBorder(strokeColor, lineWidth: isSelected ? 1.5 : 0.75)
+            )
+            .shadow(
+                color: (colorScheme == .light && !isSelected)
+                    ? Color.black.opacity(0.04)
+                    : Color.clear,
+                radius: 0.5,
+                x: 0,
+                y: 0.5
             )
             .contentShape(shape)
             .onHover { hovering in
                 isHovered = hovering
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
-            .pointingHandCursor(isInteractive)
     }
 }
 
@@ -705,7 +709,6 @@ private struct ClerkDisclosureHeaderButtonBody: View {
                 isHovered = hovering
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
-            .pointingHandCursor()
     }
 }
 
@@ -731,7 +734,6 @@ private struct ClerkSubtleHoverIconModifier: ViewModifier {
                 isHovered = hovering
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
-            .pointingHandCursor()
     }
 }
 
