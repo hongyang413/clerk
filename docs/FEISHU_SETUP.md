@@ -15,6 +15,10 @@ Clerk 提供两种飞书接入方式，按需选择一种即可：
 
 **效果**：自动在飞书云盘创建富文本云文档 + 发送摘要交互卡片（带「打开飞书文档」按钮）。
 
+<p align="center">
+  <img src="assets/settings-push.png" width="760" alt="飞书推送配置界面" />
+</p>
+
 ### 1. 创建企业自建应用
 
 1. 打开 [飞书开放平台](https://open.feishu.cn/app) 登录并创建一个「企业自建应用」。

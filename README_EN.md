@@ -18,12 +18,9 @@
 
 </div>
 
-<!-- Uncomment after adding docs/assets/preview.png -->
-<!--
 <p align="center">
   <img src="docs/assets/preview.png" width="820" alt="Clerk Main Workspace Preview" />
 </p>
--->
 
 ---
 
@@ -43,6 +40,25 @@ The costs are completely transparent:
 
 - **Biggest time cost**: the one-time setup wizard (a few minutes). Day-to-day usage is hands-free.
 - **Biggest monetary cost**: LLM API tokens used to summarize each recording (or **$0** in Local-Only mode). No subscriptions, no extra hardware.
+
+---
+
+## Screenshots
+
+Demo output generated from an 8m56s public Chinese historical drama clip (*Ming Dynasty in 1566*):
+
+<p align="center">
+  <img src="docs/assets/feishu-card.png" width="820" alt="Clerk Feishu Summary Card" />
+</p>
+
+<details>
+<summary>Expand: Full auto-formatted Feishu Cloud Doc</summary>
+
+<p align="center">
+  <img src="docs/assets/feishu-doc.png" width="760" alt="Clerk Feishu Cloud Document" />
+</p>
+
+</details>
 
 ---
 

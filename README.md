@@ -18,12 +18,9 @@
 
 </div>
 
-<!-- 放入主界面截图 docs/assets/preview.png 后取消下方注释即可在首页展示预览图 -->
-<!--
 <p align="center">
   <img src="docs/assets/preview.png" width="820" alt="Clerk 主界面预览" />
 </p>
--->
 
 ---
 
@@ -43,6 +40,29 @@
 
 - **最大的时间成本**：仅限于第一次安装和引导配置（几分钟），之后日常使用几乎零操作。
 - **最大的经济成本**：仅限于每次录音调用大模型 API 生成总结所消耗的 Token 费用（也可以开启「仅本地模式」实现零费用），**没有订阅会员，没有额外硬件**。
+
+---
+
+## 界面与效果预览
+
+以《大明王朝1566》御前算账公开片段（8 分 56 秒）为例，Clerk 自动完成转写、角色归属、核心摘要、待办提取与飞书推送：
+
+<p align="center">
+  <img src="docs/assets/feishu-card.png" width="820" alt="Clerk 飞书推送卡片实测效果" />
+</p>
+
+<details>
+<summary>点击展开：自动生成的飞书云文档「会议总结」完整排版</summary>
+
+<p align="center">
+  <img src="docs/assets/feishu-doc.png" width="760" alt="Clerk 飞书云文档会议总结长图" />
+</p>
+
+</details>
+
+| 本地模型配置 | AI 总结与词表 | 飞书推送配置 |
+| :---: | :---: | :---: |
+| <img src="docs/assets/settings-models.png" width="280" alt="本地模型配置" /> | <img src="docs/assets/settings-ai.png" width="280" alt="AI 总结配置" /> | <img src="docs/assets/settings-push.png" width="280" alt="飞书推送配置" /> |
 
 ---
 
