@@ -31,7 +31,7 @@ bash Scripts/fetch_bundled_models.sh
 
 ## 三、运行单元测试
 
-当前仓库包含 17 个测试套件（85 个用例），覆盖配置存储、语音备忘录扫描、音频标准化、Unix Socket IPC、模型下载/回退/缓存检测、4 阶段 LLM 流水线、Markdown 渲染与飞书文档转换：
+当前仓库包含 19 个测试套件（113 个用例），覆盖配置存储、语音备忘录扫描、音频标准化、Unix Socket IPC、模型下载/回退/缓存检测、4 阶段 LLM 流水线、本地 Agent 后处理、Markdown 内置预览 HTML 渲染与飞书文档转换：
 
 ```sh
 CLERK_ENABLE_NATIVE_ML=1 \
@@ -87,31 +87,31 @@ ls -lh dist/Clerk.app/Contents/Helpers/mlx.metallib
 
 ```sh
 # 标准环境
-bash Scripts/bundle_app.sh --dmg --version 1.0.0
+bash Scripts/bundle_app.sh --dmg --version 1.0.4
 
 # 缺少 Metal Toolchain 时（使用预编译回退）
-SWIFT_BUILD_FLAGS='--build-system native' bash Scripts/bundle_app.sh --dmg --version 1.0.0
+SWIFT_BUILD_FLAGS='--build-system native' bash Scripts/bundle_app.sh --dmg --version 1.0.4
 ```
 
 如果 `dist/Clerk.app` 已经打包好、只想跳过编译直接封装 `.dmg` 与 `.sha256`：
 
 ```sh
-bash Scripts/bundle_app.sh --dmg-only --version 1.0.0
+bash Scripts/bundle_app.sh --dmg-only --version 1.0.4
 ```
 
 产物位于：
 
-- `dist/Clerk-v1.0.0-arm64.dmg`
-- `dist/Clerk-v1.0.0-arm64.dmg.sha256`
+- `dist/Clerk-v1.0.4-arm64.dmg`
+- `dist/Clerk-v1.0.4-arm64.dmg.sha256`
 
 使用 GitHub CLI 一键发布（上传两个文件）：
 
 ```sh
-gh release create v1.0.0 \
-  dist/Clerk-v1.0.0-arm64.dmg \
-  dist/Clerk-v1.0.0-arm64.dmg.sha256 \
-  --title "v1.0.0" \
-  --notes "首个开源版本（Apple Silicon macOS 14+）。未签名构建首次打开如遇拦截请执行：xattr -cr /Applications/Clerk.app"
+gh release create v1.0.4 \
+  dist/Clerk-v1.0.4-arm64.dmg \
+  dist/Clerk-v1.0.4-arm64.dmg.sha256 \
+  --title "v1.0.4" \
+  --notes "Clerk v1.0.4（Apple Silicon macOS 14+）。未签名构建首次打开如遇拦截请执行：xattr -cr /Applications/Clerk.app"
 ```
 
 ---
@@ -121,7 +121,7 @@ gh release create v1.0.0 \
 - 在 Clerk **「通用」** 设置中开启 **Debug 模式** 后，每次处理录音都会在对应工作目录的 `debug/` 子目录生成 `.log` 日志，涵盖：
   - ASR 原始转写输出
   - `speech-swift` 与 `Argmax SpeakerKit` 双引擎说话人分离输出
-  - LLM 每次请求/响应 I/O
+  - LLM 每次请求/响应 I/O（云端 API：`05_llm_io.log`；本地 Agent：`05_local_agent_io.log`）
   - 4 阶段编辑原语执行报告（`04b_pipeline_edits.log`）
 - 在诊断工具中导出的诊断报告会自动脱敏 API Key 与 Secret，提交 Issue 时可直接附上。
 

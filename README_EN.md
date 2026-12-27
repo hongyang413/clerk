@@ -39,7 +39,7 @@ If you live in the Apple ecosystem (iPhone / Apple Watch + Mac), your devices al
 The costs are completely transparent:
 
 - **Biggest time cost**: the one-time setup wizard (a few minutes). Day-to-day usage is hands-free.
-- **Biggest monetary cost**: LLM API tokens used to summarize each recording (or **$0** in Local-Only mode). No subscriptions, no extra hardware.
+- **Biggest monetary cost**: LLM API tokens used to summarize each recording—or reuse an already-installed local AI agent (`Antigravity (agy)` / `Codex (codex)`) with no separate API key, or switch to **$0** Local-Only mode. No subscriptions, no extra hardware.
 
 ---
 
@@ -68,6 +68,8 @@ Demo output generated from an 8m56s public Chinese historical drama clip (*Ming 
 - **No hardware, no subscriptions**: Speech recognition and speaker separation run locally on your Mac for free; only optional LLM summarization consumes API tokens.
 - **Audio stays on your Mac**: Raw audio files are processed strictly locally and never uploaded to third-party servers.
 - **Two clean documents per recording**: Each recording gets its own workspace folder containing a readable **Dialogue Transcript** (corrected text, inferred speaker roles, natural paragraphs) and a concise **Meeting Summary** (key conclusions, decisions, and action items).
+- **Flexible AI modes (Cloud API / Local Agent / Local-Only)**: Plug in any OpenAI-compatible API (DeepSeek, Qwen, etc.), reuse your signed-in local agent CLI (`Antigravity (agy)` / `Codex (codex)`) with no API key and optional read-only past-summary context, or stay in zero-cost Local-Only mode.
+- **Built-in native Markdown preview & timestamp playback**: Open clean multi-window previews inside Clerk with instant switching between **Meeting Summary** and **Dialogue Transcript**, light/dark styling, in-page find (`⌘F`), font zoom, one-click rich-text or Markdown copy, and a bottom mini audio player that jumps straight to any clicked `[MM:SS]` timestamp.
 - **Native Feishu formatting & delivery**: Automatically converts the meeting summary into rich Feishu Docx blocks and sends a summary card to your chat or group; supports custom domain glossaries and summary prompts.
 - **Hands-off existing recordings**: First launch sets a historical watermark so old recordings are never processed unexpectedly. Review, reprocess, bulk-delete, or open any workspace folder whenever you want.
 
@@ -79,7 +81,7 @@ Demo output generated from an 8m56s public Chinese historical drama clip (*Ming 
 flowchart LR
     A["iPhone / Apple Watch<br/>Voice Memos"] -->|iCloud Sync| B["Mac Local Voice Memos"]
     B --> C["Clerk<br/>Local ASR & Diarization"]
-    C --> D["Optional LLM API<br/>Correction / Roles / Summary"]
+    C --> D["Optional AI Synthesis<br/>Cloud API / Local Agent"]
     D --> E["Local Workspace Folder<br/>Transcript + Summary"]
     D --> F["Feishu Docx & Summary Card<br/>(Extensible Push Channels)"]
 ```
@@ -88,8 +90,8 @@ flowchart LR
 | --- | --- | --- |
 | Capture & Sync | Apple Voice Memos + iCloud | Effortless recording and automatic sync to Mac |
 | Local Transcription | Open-source ASR + bundled diarization models | Free, private on-device transcription & speaker separation |
-| Post-Processing | Any OpenAI-compatible LLM API (DeepSeek, Qwen, etc.) | Produces the Dialogue Transcript and Meeting Summary |
-| Archive & Delivery | Local Markdown folders + Feishu Open Platform | Permanent local archive plus mobile-friendly summary cards |
+| Post-Processing | OpenAI-compatible API (DeepSeek, Qwen, etc.) or Local Agent (`Antigravity (agy)` / `Codex (codex)`) | Produces the Dialogue Transcript and Meeting Summary |
+| Archive & Delivery | Local Markdown folders + Built-in Preview + Feishu Open Platform | Permanent local archive, in-app reading with timestamp playback, and mobile summary cards |
 
 For deep technical details (dual-process IPC, dual-engine diarization, 4-stage edit-primitive LLM pipeline, and extension protocols), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) *(Chinese)*.
 
@@ -132,13 +134,13 @@ xattr -cr /Applications/Clerk.app
 
 1. **System Permission**: Grant *Full Disk Access* so Clerk can read synced Voice Memos on your Mac.
 2. **Local Models**: Download the local speech models with one click (defaults to the fast ModelScope mirror with automatic fallback; existing local caches are auto-detected for one-click import).
-3. **AI & Feishu (Optional)**: Add an OpenAI-compatible API key (e.g., DeepSeek, Qwen) and optional Feishu push settings—or start right away in *Local-Only Mode*.
+3. **AI & Feishu (Optional)**: Choose a Cloud Model API (DeepSeek, Qwen, etc.), a signed-in local agent CLI (`Antigravity (agy)` / `Codex (codex)`), and optional Feishu push settings—or start right away in *Local-Only Mode*.
 
 ### 3. Daily Use
 
 - Record normally with **Voice Memos** on your iPhone or Apple Watch.
 - Back on your Mac, Clerk automatically transcribes, summarizes, archives, and delivers your notes.
-- Click the **Clerk** icon in the menu bar to open the main workspace and browse transcripts, summaries, delivered docs, or reprocess older recordings.
+- Click the **Clerk** icon in the menu bar to open the main workspace. Click any recording to open the built-in preview window for transcripts, summaries, rich-text copy, and clickable timestamp audio playback, or jump to delivered docs and reprocess older recordings.
 
 ---
 

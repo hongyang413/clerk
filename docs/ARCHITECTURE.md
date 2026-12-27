@@ -27,8 +27,9 @@ flowchart TD
         Diar --> Align
     end
 
-    Align --> Post["WorkflowPostProcessor<br/>(4 阶段编辑原语 OpenAI 兼容 LLM 流水线)"]
+    Align --> Post["WorkflowPostProcessor / LocalAgentPostProcessor<br/>(云端 4 阶段流水线 / 本地 Agent 沙箱)"]
     Post --> Local["LocalMarkdownArchive<br/>(独立工作目录: 会议总结 + 对话实录)"]
+    Local --> Preview["MarkdownHTMLRenderer & MarkdownPreviewView<br/>(内置原生预览 + 时间戳回听联动)"]
     Post --> Convert["MarkdownDocumentConverter<br/>(富文本块级转换)"]
     Convert --> FeishuDoc["FeishuDocArchive<br/>(云文档 + 按月目录)"]
     FeishuDoc --> Notify["FeishuBotCardNotifier / FeishuWebhookNotifier"]
@@ -46,11 +47,11 @@ flowchart TD
 
 | Target | 职责 |
 | --- | --- |
-| `ClerkCore` | 核心领域契约（Protocol / DTO）、配置存储（`ClerkConfigStore`）、加密凭证（`FileSecretStore`）、SQLite 状态机（`SQLiteStateStore`）、流水线编排（`PipelineCoordinator`）、AI 后处理（`WorkflowPostProcessor`）、Markdown 转换与归档（`LocalMarkdownArchive`、`MarkdownDocumentConverter`）、飞书集成（`FeishuDocArchive`、`FeishuBotCardNotifier`、`FeishuWebhookNotifier`、`FeishuSetupHelper`） |
+| `ClerkCore` | 核心领域契约（Protocol / DTO）、配置存储（`ClerkConfigStore`）、加密凭证（`FileSecretStore`）、SQLite 状态机（`SQLiteStateStore`）、流水线编排（`PipelineCoordinator`）、AI 后处理（`WorkflowPostProcessor`、`LocalAgentPostProcessor`）、Markdown 转换/预览渲染与归档（`LocalMarkdownArchive`、`MarkdownDocumentConverter`、`MarkdownHTMLRenderer`）、飞书集成（`FeishuDocArchive`、`FeishuBotCardNotifier`、`FeishuWebhookNotifier`、`FeishuSetupHelper`） |
 | `ClerkMacPlatform` | macOS 平台能力：语音备忘录监听与 `CloudRecordings.db` 只读查询（`VoiceMemosSource`、`CloudRecordingsDBReader`）、文件稳定性检测（`FileStabilizer`）、原生音频重采样（`AudioNormalizer`）、权限检测（`PermissionManager`）、登录启动（`LoginItemManager`）、防休眠（`PowerAssertionManager`） |
 | `ClerkWorkerKit` | Worker 服务端、Unix Domain Socket IPC、模型管理与下载（`ModelManager`）、MLX ASR 提供方（`MlxQwen3ASRProvider`）、双引擎说话人分离提供方（`SpeechToArgmaxDiarizationProvider`）、时间戳对齐策略（`AlignmentStrategies`） |
 | `ClerkWorkerCLI` | `clerk-worker` 可执行入口，打包于 `Clerk.app/Contents/Helpers/clerk-worker` |
-| `ClerkApp` | SwiftUI 单窗口主工作台与 `MenuBarExtra` 菜单栏入口、引导向导、设置视图与 `AppViewModel` 状态管理 |
+| `ClerkApp` | SwiftUI 单窗口主工作台与 `MenuBarExtra` 菜单栏入口、内置 Markdown 预览多窗口管理（`MarkdownPreviewWindowManager`、`MarkdownPreviewView`）、引导向导、设置视图、行内提示组件（`ClerkTips`）与 `AppViewModel` 状态管理 |
 
 ---
 
@@ -96,6 +97,16 @@ flowchart TD
 4. **Stage 4 — 会议总结生成（`===META===` + `===DISCUSSION===`）**
    - 基于 Stage 3 干净对话生成标题、分类、核心摘要、待办与主题整理（支持用户自定义 `customSummaryPrompt`）。
 
+### 本地 Agent 后处理（`LocalAgentPostProcessor`）
+
+除云端 OpenAI 兼容 API 外，Clerk 还提供 `PostProcessor` 的本地 CLI Agent 实现，支持直接调用本机已登录的 **Antigravity (`agy`)** 或 **Codex (`codex`)**：
+
+- **输入预处理与隔离工作目录**：先经 `TranscriptCompressor` 做确定性预清洗与短说话人编号，再将带索引的转写文本（`transcript_indexed.txt`）与输出 JSON Schema 写入独立的临时目录，任务结束自动清理。
+- **沙箱与只读参数约束**：
+  - `agy`：使用 `--sandbox --output-format json --json-schema`；默认禁用斜杠命令/MCP（仅在用户显式开启 `allowMCPTools` 时放开）；开启 `allowArchiveReadAccess` 时通过 `--add-dir` 只读挂载归档目录。
+  - `codex`：使用 `exec --ephemeral --skip-git-repo-check -s read-only --web-search disabled --no-subagents --output-schema`；开启 `allowArchiveReadAccess` 时仅在临时工作目录生成有容量上限的只读摘要副本 `archive_context.md`，不直接暴露真实归档目录。
+- **失败分类与调试日志**：统一将退出码与 stderr/stdout 归类为未安装、未认证/401、额度耗尽/429、超时或输出解析异常；开启 Debug 模式时将调用参数、Prompt 与原始响应写入 `debug/05_local_agent_io.log`。
+
 ### 双文档渲染分离
 
 - **文档 1：对话实录（`_对话实录.md`）**
@@ -104,6 +115,9 @@ flowchart TD
 - **文档 2：会议总结（`<总结标题>(YYYY-MM-DD).md` 与飞书云文档）**
   - 不包含纠错说明与逐字稿；多条核心摘要通过 `MarkdownDocumentParser.splitSummaryItems(_:)`（含小数保护 `(?!\d)`）确保始终分行展示。
   - 飞书推送经由 `MarkdownDocumentConverter` 转换为原生飞书 Docx 块结构（标题、多级列表、表格、高亮块等）后分批写入。
+- **内置原生预览渲染（`MarkdownHTMLRenderer` + `MarkdownPreviewView`）**
+  - 在应用内通过受严格 CSP（`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';`）约束的 HTML 渲染本地 Markdown，支持浅色 / 深色自适应、页内查找与字号缩放。
+  - 自动解析 `[MM:SS]` / `[MM:SS - MM:SS]` 时间戳为可点击按钮，点击后调用 `RecordingAudioPlayer.seekAndPlay` 跳转播放原声；支持点击 `./..._对话实录.md` 相对链接切换标签（并经由 `LocalMarkdownArchive.encodeMarkdownRelativePath` 正确转义文件名中的括号等字符），同时提供富文本 / Markdown 原文双模式复制。
 
 ---
 
@@ -115,7 +129,7 @@ flowchart TD
 - `ASRProvider`：本地或远端 ASR 引擎（当前实现：`MlxQwen3ASRProvider`）
 - `DiarizationProvider`：说话人分离引擎（当前实现：`SpeechToArgmaxDiarizationProvider`）
 - `AlignmentStrategy`：词级时间戳与说话人时间轴对齐策略
-- `PostProcessor`：文本后处理流水线（当前实现：`WorkflowPostProcessor`）
+- `PostProcessor`：文本后处理流水线（当前实现：`WorkflowPostProcessor`、`LocalAgentPostProcessor`）
 - `ArchiveTarget`：文档归档目标（当前实现：`LocalMarkdownArchive`、`FeishuDocArchive`）
 - `Notifier`：消息通知渠道（当前实现：`FeishuBotCardNotifier`、`FeishuWebhookNotifier`）
 - `SecretStore`：敏感凭证加密存储（当前实现：`FileSecretStore`）
