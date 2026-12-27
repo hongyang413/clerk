@@ -233,7 +233,7 @@ struct StatusBarPopoverView: View {
                 onClosePopover()
                 onQuit()
             } label: {
-                Text("退出书记员")
+                Text("退出 Clerk")
                     .font(.caption)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)

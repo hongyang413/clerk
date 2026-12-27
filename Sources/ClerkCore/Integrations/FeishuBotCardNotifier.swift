@@ -51,7 +51,7 @@ public final class FeishuBotCardNotifier: Notifier, Sendable {
             category: .personalNote,
             recordedAt: Date(),
             duration: 65,
-            summary: "这是一条来自 Clerk（书记员）的测试通知卡片，说明飞书机器人推送配置已生效。",
+            summary: "这是一条来自 Clerk 的测试通知卡片，说明飞书机器人推送配置已生效。",
             actionItems: [
                 ActionItem(description: "确认飞书应用凭证与接收目标配置无误", owner: "Clerk", due: nil),
             ],

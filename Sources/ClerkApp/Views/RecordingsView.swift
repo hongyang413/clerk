@@ -235,7 +235,7 @@ struct RecordingsView: View {
                     case .resetToRawUnprocessed:
                         Text("将从当前列表移除，并在「原始录音」中恢复为「未处理」状态；已生成的录音工作目录（含会议总结、对话实录、音频副本与调试日志）将移入废纸篓（不会删除语音备忘录原音频）。")
                     case .hideFromLibrary:
-                        Text("将从书记员所有列表中彻底隐藏，自动扫描不再拉取（可在「原始录音」中手动点击「重新拉取」恢复）；已生成的录音工作目录（含会议总结、对话实录、音频副本与调试日志）将移入废纸篓（不会删除语音备忘录原音频）。")
+                        Text("将从 Clerk 所有列表中彻底隐藏，自动扫描不再拉取（可在「原始录音」中手动点击「重新拉取」恢复）；已生成的录音工作目录（含会议总结、对话实录、音频副本与调试日志）将移入废纸篓（不会删除语音备忘录原音频）。")
                     }
                 }
         }
@@ -589,7 +589,7 @@ struct RecordingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("发现 \(items.count) 条语音备忘录尚未下载到本机")
                     .font(.subheadline.weight(.semibold))
-                Text("\(previewTitles)\(suffix) · iCloud 语音备忘录默认按需下载音频文件。请在 macOS「语音备忘录」中点击播放该录音以触发下载，下载完成后书记员会自动识别并处理。")
+                Text("\(previewTitles)\(suffix) · iCloud 语音备忘录默认按需下载音频文件。请在 macOS「语音备忘录」中点击播放该录音以触发下载，下载完成后 Clerk 会自动识别并处理。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -650,7 +650,7 @@ struct RecordingsView: View {
             ContentUnavailableView {
                 Label("暂无已转写录音", systemImage: "waveform")
             } description: {
-                Text("当 iPhone / Apple Watch 语音备忘录同步到本机后，书记员会自动识别并生成纪要。")
+                Text("当 iPhone / Apple Watch 语音备忘录同步到本机后，Clerk 会自动识别并生成纪要。")
             } actions: {
                 if !viewModel.allRecordings.isEmpty {
                     Button("查看原始录音（\(viewModel.allRecordings.count) 条）") {

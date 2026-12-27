@@ -591,11 +591,12 @@ struct FeishuIntegrationsTests {
         ])
 
         let folderResult = try await helper.setupArchiveFolder(
-            folderName: "书记员归档",
+            folderName: FeishuSetupHelper.defaultArchiveFolderName,
             shareWithReceiveID: "ou_mobile_1",
             receiveIDType: .openID
         )
         #expect(folderResult.folderToken == "fld_clerk_archive")
+        #expect(folderResult.folderName == "Clerk 归档")
         #expect(folderResult.folderURL == "https://feishu.cn/drive/folder/fld_clerk_archive")
         #expect(folderResult.createdNew == true)
         #expect(folderResult.sharedWithTarget == true)
@@ -605,6 +606,54 @@ struct FeishuIntegrationsTests {
         #expect(perm["member_type"] as? String == "openid")
         #expect(perm["member_id"] as? String == "ou_mobile_1")
         #expect(perm["perm"] as? String == "full_access")
+    }
+
+    @Test func setupArchiveFolderReusesLegacyFolderWithoutCreatingDuplicate() async throws {
+        let createCalled = OSAllocatedUnfairLock(initialState: false)
+        let session = MockURLProtocol.makeSession { request in
+            let path = request.url?.path ?? ""
+            if path == "/open-apis/auth/v3/tenant_access_token/internal" {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "tenant_access_token": "t-legacy", "expire": 7200]
+                )
+            }
+            if path == "/open-apis/drive/explorer/v2/root_folder/meta" {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "data": ["token": "fld_app_root"]]
+                )
+            }
+            if path == "/open-apis/drive/v1/files" {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: [
+                        "code": 0,
+                        "msg": "ok",
+                        "data": [
+                            "files": [
+                                ["token": "fld_legacy_archive", "name": "书记员归档", "type": "folder"],
+                            ],
+                        ],
+                    ]
+                )
+            }
+            if path == "/open-apis/drive/v1/files/create_folder" {
+                createCalled.withLock { $0 = true }
+                throw IntegrationError.invalidURL("Should not create a new folder when legacy folder exists")
+            }
+            throw IntegrationError.invalidURL("Unhandled path: \(path)")
+        }
+
+        let authClient = FeishuAuthClient(appID: "cli_1", appSecret: "sec_1", session: session)
+        let helper = FeishuSetupHelper(authClient: authClient, session: session)
+
+        let result = try await helper.setupArchiveFolder()
+        #expect(result.folderToken == "fld_legacy_archive")
+        #expect(result.folderName == "书记员归档")
+        #expect(result.folderURL == "https://feishu.cn/drive/folder/fld_legacy_archive")
+        #expect(result.createdNew == false)
+        #expect(createCalled.withLock { $0 } == false)
     }
 
     @Test func webhookRejectsHTTPAndAcceptsHTTPS() async throws {

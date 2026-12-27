@@ -12,7 +12,7 @@ struct MainRootView: View {
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 64, height: 64)
-                    ProgressView("正在初始化书记员…")
+                    ProgressView("正在初始化 Clerk…")
                         .controlSize(.regular)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

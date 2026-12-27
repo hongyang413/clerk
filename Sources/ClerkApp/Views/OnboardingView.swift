@@ -111,7 +111,7 @@ struct OnboardingView: View {
                 .frame(width: 48, height: 48)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("欢迎使用书记员（Clerk）")
+                Text("欢迎使用 Clerk")
                     .font(.title2.bold())
                 Text("完成以下必要准备后即可进入主工作台，全程仅需一次配置")
                     .font(.subheadline)
@@ -215,7 +215,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label("授予「完全磁盘访问权限」", systemImage: "lock.shield")
                     .font(.headline)
-                Text("书记员需要以只读方式访问 Apple 语音备忘录的本地目录，以便在 iCloud 同步新录音后自动完成转写。我们不会修改或删除你的任何原始录音。")
+                Text("Clerk 需要以只读方式访问 Apple 语音备忘录的本地目录，以便在 iCloud 同步新录音后自动完成转写。我们不会修改或删除你的任何原始录音。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -277,7 +277,7 @@ struct OnboardingView: View {
                     Text("操作指引：")
                         .font(.caption.bold())
                     Text("1. 点击上方「打开系统设置」跳转到「隐私与安全性 → 完全磁盘访问权限」。")
-                    Text("2. 找到并开启「Clerk（书记员）」右侧开关；若列表中没有，请点击左下角「+」添加。")
+                    Text("2. 找到并开启「Clerk」右侧开关；若列表中没有，请点击左下角「+」添加。")
                     Text("3. 授权完成后切回本窗口，系统会自动识别并解锁下一步。")
                 }
                 .font(.caption)

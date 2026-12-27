@@ -1796,7 +1796,7 @@ public final class AppViewModel {
         let target = config.feishu.receiveID.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let result = try await helper.setupArchiveFolder(
-                folderName: "书记员归档",
+                folderName: FeishuSetupHelper.defaultArchiveFolderName,
                 shareWithReceiveID: target.isEmpty ? nil : target,
                 receiveIDType: config.feishu.receiveIDType
             )
@@ -1804,7 +1804,7 @@ public final class AppViewModel {
             feishuCreatedFolderURL = result.folderURL
             autoSaveNow()
 
-            let actionText = result.createdNew ? "已创建「书记员归档」目录" : "已关联现有「书记员归档」目录"
+            let actionText = result.createdNew ? "已创建「\(result.folderName)」目录" : "已关联现有「\(result.folderName)」目录"
             if result.sharedWithTarget {
                 feishuFolderSetupResult = "\(actionText)并已为您开通可管理权限 ✓"
             } else if let warning = result.shareWarning {

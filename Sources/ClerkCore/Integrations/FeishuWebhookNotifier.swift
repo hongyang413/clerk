@@ -48,7 +48,7 @@ public final class FeishuWebhookNotifier: Notifier, Sendable {
             category: .personalNote,
             recordedAt: nowProvider(),
             duration: 42,
-            summary: "这是一条来自 Clerk（书记员）的测试通知卡片，说明飞书群机器人 Webhook 配置已生效。",
+            summary: "这是一条来自 Clerk 的测试通知卡片，说明飞书群机器人 Webhook 配置已生效。",
             actionItems: [
                 ActionItem(description: "确认飞书群机器人可正常接收纪要摘要卡片", owner: "Clerk", due: nil),
             ],

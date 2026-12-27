@@ -28,7 +28,7 @@ struct ClerkApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .appTermination) {
-                Button("退出书记员") {
+                Button("退出 Clerk") {
                     appDelegate.quitApp()
                 }
                 .keyboardShortcut("q", modifiers: .command)

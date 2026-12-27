@@ -22,6 +22,7 @@ public struct FeishuChatSummary: Sendable, Equatable, Identifiable {
 
 public struct FeishuSetupFolderResult: Sendable, Equatable {
     public let folderToken: String
+    public let folderName: String
     public let folderURL: String
     public let createdNew: Bool
     public let sharedWithTarget: Bool
@@ -29,12 +30,14 @@ public struct FeishuSetupFolderResult: Sendable, Equatable {
 
     public init(
         folderToken: String,
+        folderName: String = FeishuSetupHelper.defaultArchiveFolderName,
         folderURL: String,
         createdNew: Bool,
         sharedWithTarget: Bool,
         shareWarning: String? = nil
     ) {
         self.folderToken = folderToken
+        self.folderName = folderName
         self.folderURL = folderURL
         self.createdNew = createdNew
         self.sharedWithTarget = sharedWithTarget
@@ -44,6 +47,9 @@ public struct FeishuSetupFolderResult: Sendable, Equatable {
 
 public final class FeishuSetupHelper: Sendable {
     public static let openPlatformURL = URL(string: "https://open.feishu.cn/app")!
+    public static let defaultArchiveFolderName = "Clerk 归档"
+    // Retain the legacy Chinese folder name purely so existing users don't get duplicate archive folders.
+    public static let legacyArchiveFolderNames = ["书记员归档"]
 
     public static let requiredPermissionsJSON = """
     {
@@ -166,7 +172,8 @@ public final class FeishuSetupHelper: Sendable {
     }
 
     public func setupArchiveFolder(
-        folderName: String = "书记员归档",
+        folderName: String = FeishuSetupHelper.defaultArchiveFolderName,
+        fallbackFolderNames: [String] = FeishuSetupHelper.legacyArchiveFolderNames,
         shareWithReceiveID: String? = nil,
         receiveIDType: FeishuReceiveIDType = .openID
     ) async throws -> FeishuSetupFolderResult {
@@ -190,9 +197,18 @@ public final class FeishuSetupHelper: Sendable {
         )
 
         let folderToken: String
+        let resolvedFolderName: String
         let createdNew: Bool
-        if let existing = filesResponse.data?.files.first(where: { $0.type == "folder" && $0.name == folderName }) {
+        let files = filesResponse.data?.files ?? []
+        if let existing = files.first(where: { $0.type == "folder" && $0.name == folderName }) {
             folderToken = existing.token
+            resolvedFolderName = existing.name
+            createdNew = false
+        } else if let legacy = fallbackFolderNames.lazy.compactMap({ name in
+            files.first(where: { $0.type == "folder" && $0.name == name })
+        }).first {
+            folderToken = legacy.token
+            resolvedFolderName = legacy.name
             createdNew = false
         } else {
             let createURL = baseURL.appendingPathComponent("open-apis/drive/v1/files/create_folder")
@@ -205,6 +221,7 @@ public final class FeishuSetupHelper: Sendable {
                 throw IntegrationError.emptyResponse("创建飞书归档文件夹返回空 token")
             }
             folderToken = newToken
+            resolvedFolderName = folderName
             createdNew = true
         }
 
@@ -226,6 +243,7 @@ public final class FeishuSetupHelper: Sendable {
         let folderURL = docWebBaseURL.appendingPathComponent("drive/folder/\(folderToken)").absoluteString
         return FeishuSetupFolderResult(
             folderToken: folderToken,
+            folderName: resolvedFolderName,
             folderURL: folderURL,
             createdNew: createdNew,
             sharedWithTarget: sharedWithTarget,

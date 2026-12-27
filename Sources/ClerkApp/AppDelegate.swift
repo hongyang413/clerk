@@ -217,7 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let isVisible = mainWindow?.isVisible == true && NSApp.isActive && mainWindow?.isMiniaturized == false
         let toggleItem = NSMenuItem(
-            title: isVisible ? "收起主窗口" : "打开书记员",
+            title: isVisible ? "收起主窗口" : "打开 Clerk",
             action: #selector(menuToggleMainWindow),
             keyEquivalent: ""
         )
@@ -238,7 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
-            title: "退出书记员",
+            title: "退出 Clerk",
             action: #selector(menuQuitApp),
             keyEquivalent: "q"
         )
@@ -272,7 +272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let hostingController = NSHostingController(rootView: rootView)
 
         let window = NSWindow(contentViewController: hostingController)
-        window.title = "书记员"
+        window.title = "Clerk"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.setContentSize(NSSize(width: 920, height: 640))
         window.minSize = NSSize(width: 780, height: 520)
@@ -299,15 +299,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func syncStatusItemAppearance() {
         guard let button = statusItem?.button else { return }
         let symbolName = viewModel.appStatus.sfSymbolName
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Clerk 书记员")
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Clerk")
         image?.isTemplate = true
         button.image = image
 
         if let progress = viewModel.activeProgress {
             let pct = Int((min(max(progress.stageProgress, 0), 1) * 100).rounded())
-            button.toolTip = "书记员 - \(progress.title) (\(RecordingDisplay.stageLabel(for: progress.status)) \(pct)%)"
+            button.toolTip = "Clerk - \(progress.title) (\(RecordingDisplay.stageLabel(for: progress.status)) \(pct)%)"
         } else {
-            button.toolTip = "书记员 - \(viewModel.appStatus.label)"
+            button.toolTip = "Clerk - \(viewModel.appStatus.label)"
         }
     }
 }

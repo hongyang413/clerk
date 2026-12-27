@@ -129,7 +129,7 @@ struct GeneralSettingsView: View {
                 }
             }
 
-            Section("关于书记员") {
+            Section("关于 Clerk") {
                 HStack(spacing: 14) {
                     AppIconProvider.swiftUIImage
                         .resizable()
@@ -137,8 +137,8 @@ struct GeneralSettingsView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 52, height: 52)
                     VStack(alignment: .leading, spacing: 3) {
-                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
-                        Text("Clerk（书记员）")
+                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.4"
+                        Text("Clerk")
                             .font(.headline)
                         Text("v\(appVersion) · Pure Swift · Native macOS 14+")
                             .font(.caption)
@@ -1272,13 +1272,13 @@ struct PushSettingsView: View {
         Section("3. 云文档归档目录（自动创建或粘贴链接）") {
             HStack {
                 if viewModel.config.feishu.rootFolderToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button("一键创建「书记员归档」目录并授权给我") {
+                    Button("一键创建「Clerk 归档」目录并授权给我") {
                         Task { await viewModel.autoSetupFeishuArchiveFolder() }
                     }
                     .buttonStyle(.clerkPrimary)
                     .disabled(viewModel.isSettingUpFeishuFolder)
                 } else {
-                    Button("一键创建「书记员归档」目录并授权给我") {
+                    Button("一键创建「Clerk 归档」目录并授权给我") {
                         Task { await viewModel.autoSetupFeishuArchiveFolder() }
                     }
                     .buttonStyle(.clerkSecondary)

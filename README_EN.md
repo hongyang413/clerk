@@ -2,7 +2,7 @@
 
 <img src="Resources/AppIcon.png" width="96" height="96" alt="Clerk App Icon" />
 
-# Clerk (书记员)
+# Clerk
 
 **iPhone / Apple Watch + Mac = Your Local AI Voice Recorder**
 

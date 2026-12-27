@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This project (**Clerk / 书记员**) is licensed under the [Apache License, Version 2.0](LICENSE) (Copyright 2026 hongyang413).
+This project (**Clerk**) is licensed under the [Apache License, Version 2.0](LICENSE) (Copyright 2026 hongyang413).
 
 Clerk incorporates or depends on the following third-party open-source software and AI models. Original copyright notices and license terms remain with their respective owners.
 
