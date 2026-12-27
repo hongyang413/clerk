@@ -85,7 +85,7 @@ public protocol PushDocumentRenderer: Sendable {
 public enum MarkdownDocumentParser {
     // MARK: Inline Parsing
 
-    public static func parseInline(_ raw: String) -> [PushInlineSpan] {
+    public static func parseInline(_ raw: String, allowRelativeLinks: Bool = false) -> [PushInlineSpan] {
         guard !raw.isEmpty else { return [] }
         var spans: [PushInlineSpan] = []
         var buffer = ""
@@ -123,10 +123,10 @@ public enum MarkdownDocumentParser {
                 }
             }
 
-            // Hyperlink: [label](http://...|https://...)
-            if ch == "[", let parsedLink = parseLink(chars, from: i) {
+            // Hyperlink: [label](http://...|https://...) or relative ./ when allowed
+            if ch == "[", let parsedLink = parseLink(chars, from: i, allowRelativeLinks: allowRelativeLinks) {
                 flushBuffer()
-                for child in parseInline(parsedLink.label) {
+                for child in parseInline(parsedLink.label, allowRelativeLinks: allowRelativeLinks) {
                     var styled = child
                     styled.linkURL = parsedLink.url
                     appendSpan(styled, to: &spans)
@@ -141,7 +141,7 @@ public enum MarkdownDocumentParser {
                 let inner = String(chars[(i + 2) ..< close])
                 if !inner.isEmpty, !inner.hasPrefix(" "), !inner.hasSuffix(" ") {
                     flushBuffer()
-                    for child in parseInline(inner) {
+                    for child in parseInline(inner, allowRelativeLinks: allowRelativeLinks) {
                         var styled = child
                         styled.bold = true
                         appendSpan(styled, to: &spans)
@@ -157,7 +157,7 @@ public enum MarkdownDocumentParser {
                 let inner = String(chars[(i + 2) ..< close])
                 if !inner.isEmpty, !inner.hasPrefix(" "), !inner.hasSuffix(" ") {
                     flushBuffer()
-                    for child in parseInline(inner) {
+                    for child in parseInline(inner, allowRelativeLinks: allowRelativeLinks) {
                         var styled = child
                         styled.bold = true
                         appendSpan(styled, to: &spans)
@@ -173,7 +173,7 @@ public enum MarkdownDocumentParser {
                 let inner = String(chars[(i + 2) ..< close])
                 if !inner.isEmpty {
                     flushBuffer()
-                    for child in parseInline(inner) {
+                    for child in parseInline(inner, allowRelativeLinks: allowRelativeLinks) {
                         var styled = child
                         styled.strikethrough = true
                         appendSpan(styled, to: &spans)
@@ -192,7 +192,7 @@ public enum MarkdownDocumentParser {
                 let inner = String(chars[(i + 1) ..< close])
                 if !inner.isEmpty, !inner.hasSuffix(" ") {
                     flushBuffer()
-                    for child in parseInline(inner) {
+                    for child in parseInline(inner, allowRelativeLinks: allowRelativeLinks) {
                         var styled = child
                         styled.italic = true
                         appendSpan(styled, to: &spans)
@@ -210,29 +210,29 @@ public enum MarkdownDocumentParser {
         return spans
     }
 
-    public static func parseInlineWithLeadInHighlight(_ raw: String) -> [PushInlineSpan] {
+    public static func parseInlineWithLeadInHighlight(_ raw: String, allowRelativeLinks: Bool = false) -> [PushInlineSpan] {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
         // Do not override explicit bold markup already authored in text
         if trimmed.contains("**") || trimmed.contains("__") {
-            return parseInline(trimmed)
+            return parseInline(trimmed, allowRelativeLinks: allowRelativeLinks)
         }
 
         if let range = matchLeadInPrefix(trimmed) {
             let prefix = String(trimmed[trimmed.startIndex ..< range.upperBound])
             let rest = String(trimmed[range.upperBound...])
             var spans: [PushInlineSpan] = [PushInlineSpan(text: prefix, bold: true)]
-            for span in parseInline(rest) {
+            for span in parseInline(rest, allowRelativeLinks: allowRelativeLinks) {
                 appendSpan(span, to: &spans)
             }
             return spans
         }
 
-        return parseInline(trimmed)
+        return parseInline(trimmed, allowRelativeLinks: allowRelativeLinks)
     }
 
-    public static func parseHeadingInline(_ raw: String) -> [PushInlineSpan] {
+    public static func parseHeadingInline(_ raw: String, allowRelativeLinks: Bool = false) -> [PushInlineSpan] {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
@@ -245,7 +245,7 @@ public enum MarkdownDocumentParser {
             if let captureRange {
                 let timestamp = String(trimmed[captureRange])
                 let mainPart = String(trimmed[..<fullRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                var spans = parseInline(mainPart)
+                var spans = parseInline(mainPart, allowRelativeLinks: allowRelativeLinks)
                 if !spans.isEmpty {
                     appendSpan(PushInlineSpan(text: " "), to: &spans)
                 }
@@ -254,7 +254,7 @@ public enum MarkdownDocumentParser {
             }
         }
 
-        return parseInline(trimmed)
+        return parseInline(trimmed, allowRelativeLinks: allowRelativeLinks)
     }
 
     // MARK: Summary Splitting
@@ -302,7 +302,7 @@ public enum MarkdownDocumentParser {
 
     // MARK: Block Parsing
 
-    public static func parseMarkdownBlocks(_ markdown: String, headingLevelOffset: Int = 0) -> [PushDocumentNode] {
+    public static func parseMarkdownBlocks(_ markdown: String, headingLevelOffset: Int = 0, allowRelativeLinks: Bool = false) -> [PushDocumentNode] {
         let normalized = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -347,7 +347,7 @@ public enum MarkdownDocumentParser {
             }
 
             // ATX Heading: # ... ####
-            if let heading = parseHeadingLine(trimmed, offset: headingLevelOffset) {
+            if let heading = parseHeadingLine(trimmed, offset: headingLevelOffset, allowRelativeLinks: allowRelativeLinks) {
                 nodes.append(heading)
                 i += 1
                 continue
@@ -355,7 +355,7 @@ public enum MarkdownDocumentParser {
 
             // Markdown pipe table
             if i + 1 < lines.count, isTableRow(trimmed), isTableSeparator(lines[i + 1].trimmingCharacters(in: .whitespaces)) {
-                let headerCells = splitTableRow(trimmed).map { parseInline($0) }
+                let headerCells = splitTableRow(trimmed).map { parseInline($0, allowRelativeLinks: allowRelativeLinks) }
                 var bodyRows: [[[PushInlineSpan]]] = []
                 i += 2
                 while i < lines.count {
@@ -363,7 +363,7 @@ public enum MarkdownDocumentParser {
                     if rowTrimmed.isEmpty || !isTableRow(rowTrimmed) {
                         break
                     }
-                    bodyRows.append(splitTableRow(rowTrimmed).map { parseInline($0) })
+                    bodyRows.append(splitTableRow(rowTrimmed).map { parseInline($0, allowRelativeLinks: allowRelativeLinks) })
                     i += 1
                 }
                 nodes.append(.table(headers: headerCells, rows: bodyRows))
@@ -383,13 +383,13 @@ public enum MarkdownDocumentParser {
                     quoteLines.append(content)
                     i += 1
                 }
-                let children = parseMarkdownBlocks(quoteLines.joined(separator: "\n"), headingLevelOffset: 0)
+                let children = parseMarkdownBlocks(quoteLines.joined(separator: "\n"), headingLevelOffset: 0, allowRelativeLinks: allowRelativeLinks)
                 nodes.append(.quote(children: children))
                 continue
             }
 
             // Task list item: - [ ] / - [x] / * [ ] / * [x]
-            if let todo = parseTodoLine(trimmed) {
+            if let todo = parseTodoLine(trimmed, allowRelativeLinks: allowRelativeLinks) {
                 nodes.append(todo)
                 i += 1
                 continue
@@ -402,17 +402,17 @@ public enum MarkdownDocumentParser {
                     let lRaw = lines[i]
                     let lTrimmed = lRaw.trimmingCharacters(in: .whitespaces)
                     if lTrimmed.isEmpty { break }
-                    if parseTodoLine(lTrimmed) != nil { break }
+                    if parseTodoLine(lTrimmed, allowRelativeLinks: allowRelativeLinks) != nil { break }
                     if parseListItemLine(lRaw) == nil { break }
                     listLines.append(lRaw)
                     i += 1
                 }
-                nodes.append(contentsOf: buildNestedListNodes(from: listLines))
+                nodes.append(contentsOf: buildNestedListNodes(from: listLines, allowRelativeLinks: allowRelativeLinks))
                 continue
             }
 
             // Standard paragraph
-            nodes.append(.paragraph(spans: parseInline(trimmed)))
+            nodes.append(.paragraph(spans: parseInline(trimmed, allowRelativeLinks: allowRelativeLinks)))
             i += 1
         }
 
@@ -466,7 +466,7 @@ public enum MarkdownDocumentParser {
         return nil
     }
 
-    private static func parseLink(_ chars: [Character], from start: Int) -> (label: String, url: String, nextIndex: Int)? {
+    private static func parseLink(_ chars: [Character], from start: Int, allowRelativeLinks: Bool = false) -> (label: String, url: String, nextIndex: Int)? {
         var idx = start + 1
         var labelEnd: Int?
         while idx < chars.count {
@@ -481,20 +481,53 @@ public enum MarkdownDocumentParser {
               chars[closeBracket + 1] == "(" else {
             return nil
         }
-        var urlIdx = closeBracket + 2
+        let urlStart = closeBracket + 2
+        var urlIdx = urlStart
         var urlEnd: Int?
-        while urlIdx < chars.count {
-            if chars[urlIdx] == ")" {
-                urlEnd = urlIdx
-                break
+        var rawDestination: String?
+
+        if urlIdx < chars.count, chars[urlIdx] == "<" {
+            var angleIdx = urlIdx + 1
+            while angleIdx < chars.count {
+                if chars[angleIdx] == ">" {
+                    if angleIdx + 1 < chars.count, chars[angleIdx + 1] == ")" {
+                        rawDestination = String(chars[(urlIdx + 1) ..< angleIdx])
+                        urlEnd = angleIdx + 1
+                    }
+                    break
+                }
+                angleIdx += 1
             }
-            urlIdx += 1
+        } else {
+            var parenDepth = 0
+            while urlIdx < chars.count {
+                let ch = chars[urlIdx]
+                if ch == "\\", urlIdx + 1 < chars.count {
+                    urlIdx += 2
+                    continue
+                }
+                if ch == "(" {
+                    parenDepth += 1
+                } else if ch == ")" {
+                    if parenDepth == 0 {
+                        urlEnd = urlIdx
+                        break
+                    }
+                    parenDepth -= 1
+                }
+                urlIdx += 1
+            }
         }
+
         guard let closeParen = urlEnd else { return nil }
         let label = String(chars[(start + 1) ..< closeBracket])
-        let url = String(chars[(closeBracket + 2) ..< closeParen]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !label.isEmpty,
-              url.hasPrefix("https://") || url.hasPrefix("http://") else {
+        let url = (rawDestination ?? String(chars[urlStart ..< closeParen]))
+            .replacingOccurrences(of: "\\)", with: ")")
+            .replacingOccurrences(of: "\\(", with: "(")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let isAllowedExternal = url.hasPrefix("https://") || url.hasPrefix("http://")
+        let isAllowedRelative = allowRelativeLinks && url.hasPrefix("./")
+        guard !label.isEmpty, isAllowedExternal || isAllowedRelative else {
             return nil
         }
         return (label: label, url: url, nextIndex: closeParen + 1)
@@ -525,7 +558,7 @@ public enum MarkdownDocumentParser {
         return trimmed.range(of: pattern, options: .regularExpression) != nil
     }
 
-    private static func parseHeadingLine(_ trimmed: String, offset: Int) -> PushDocumentNode? {
+    private static func parseHeadingLine(_ trimmed: String, offset: Int, allowRelativeLinks: Bool = false) -> PushDocumentNode? {
         guard trimmed.hasPrefix("#") else { return nil }
         var hashes = 0
         for ch in trimmed {
@@ -541,10 +574,10 @@ public enum MarkdownDocumentParser {
         let content = String(afterHashes).trimmingCharacters(in: .whitespaces)
         guard !content.isEmpty else { return nil }
         let level = min(max(hashes + offset, 1), 4)
-        return .heading(level: level, spans: parseHeadingInline(content))
+        return .heading(level: level, spans: parseHeadingInline(content, allowRelativeLinks: allowRelativeLinks))
     }
 
-    private static func parseTodoLine(_ trimmed: String) -> PushDocumentNode? {
+    private static func parseTodoLine(_ trimmed: String, allowRelativeLinks: Bool = false) -> PushDocumentNode? {
         let prefixes: [(prefix: String, done: Bool)] = [
             ("- [ ] ", false),
             ("* [ ] ", false),
@@ -556,7 +589,7 @@ public enum MarkdownDocumentParser {
         for entry in prefixes {
             if trimmed.hasPrefix(entry.prefix) {
                 let text = String(trimmed.dropFirst(entry.prefix.count)).trimmingCharacters(in: .whitespaces)
-                return .todoItem(done: entry.done, spans: parseInline(text))
+                return .todoItem(done: entry.done, spans: parseInline(text, allowRelativeLinks: allowRelativeLinks))
             }
         }
         return nil
@@ -597,7 +630,7 @@ public enum MarkdownDocumentParser {
         return nil
     }
 
-    private static func buildNestedListNodes(from rawLines: [String]) -> [PushDocumentNode] {
+    private static func buildNestedListNodes(from rawLines: [String], allowRelativeLinks: Bool = false) -> [PushDocumentNode] {
         struct MutableItem {
             let indent: Int
             let isOrdered: Bool
@@ -635,7 +668,7 @@ public enum MarkdownDocumentParser {
             let item = MutableItem(
                 indent: entry.indent,
                 isOrdered: entry.isOrdered,
-                spans: parseInlineWithLeadInHighlight(entry.text)
+                spans: parseInlineWithLeadInHighlight(entry.text, allowRelativeLinks: allowRelativeLinks)
             )
             while let top = stack.last, entry.indent <= top.indent {
                 stack.removeLast()

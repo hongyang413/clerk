@@ -22,23 +22,21 @@ struct GeneralSettingsView: View {
                         viewModel.autoSaveNow()
                     }
 
-                Picker("防休眠策略", selection: $viewModel.config.powerMode) {
+                Picker(selection: $viewModel.config.powerMode) {
                     Text("省电唤醒补扫模式（推荐 MacBook）")
                         .tag(PowerMode.powerSavingWakeRescan)
                     Text("实时自动化模式（推荐插电 Mac mini）")
                         .tag(PowerMode.realtimeAlwaysOn)
+                } label: {
+                    ClerkLabelWithTip(
+                        title: "防休眠策略",
+                        summary: "控制录音处理期间是否阻止 Mac 自动休眠。",
+                        detail: "• 省电唤醒补扫（推荐 MacBook）：仅在处理队列活跃时防休眠，唤醒后自动补扫新录音。\n• 实时自动化（推荐插电 Mac mini）：运行期间持续防深度休眠（允许熄屏），iCloud 同步后秒级触发。"
+                    )
                 }
                 .onChange(of: viewModel.config.powerMode) { _, _ in
                     viewModel.autoSaveNow()
                 }
-
-                Text(
-                    viewModel.config.powerMode == .realtimeAlwaysOn
-                        ? "运行期间阻止系统进入深度休眠（允许熄屏），确保 iCloud 同步后秒级触发。"
-                        : "仅在队列有活跃任务时防休眠；唤醒时自动补扫休眠期间同步的新录音。"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
 
             Section("本地归档") {
@@ -60,14 +58,16 @@ struct GeneralSettingsView: View {
             }
 
             Section("调试模式（Debug）") {
-                Toggle("开启 Debug 调试文档输出", isOn: $viewModel.config.debugModeEnabled)
-                    .onChange(of: viewModel.config.debugModeEnabled) { _, _ in
-                        viewModel.autoSaveNow()
-                    }
-
-                Text("开启后，每次处理录音都会在该录音工作目录的 debug 子目录中生成 01_asr.log、02a_diarization_speech_swift.log、02b_diarization_argmax.log、03_aligned.log、04_compressed_input.log、05_llm_io.log 与 06_final_artifact.log 纯文本调试日志，便于排查转写、双引擎说话人分离、对齐与大模型输入输出效果。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Toggle(isOn: $viewModel.config.debugModeEnabled) {
+                    ClerkLabelWithTip(
+                        title: "开启 Debug 调试文档输出",
+                        summary: "开启后会在每条录音的工作目录内生成 debug 子目录，保存各阶段纯文本调试日志。",
+                        detail: "包含 ASR、双引擎说话人分离、对齐、压缩输入、AI 往返与最终产物日志，便于排查效果问题。"
+                    )
+                }
+                .onChange(of: viewModel.config.debugModeEnabled) { _, _ in
+                    viewModel.autoSaveNow()
+                }
 
                 HStack {
                     Spacer()
@@ -116,10 +116,16 @@ struct GeneralSettingsView: View {
             Section {
                 ClerkDisclosureHeader(title: "高级选项", isExpanded: $showAdvanced)
                 if showAdvanced {
-                    Toggle("文件哈希变更时重新处理（二次裁剪兼容）", isOn: $viewModel.config.reprocessOnHashChange)
-                        .onChange(of: viewModel.config.reprocessOnHashChange) { _, _ in
-                            viewModel.autoSaveNow()
-                        }
+                    Toggle(isOn: $viewModel.config.reprocessOnHashChange) {
+                        ClerkLabelWithTip(
+                            title: "文件哈希变更时重新处理（二次裁剪兼容）",
+                            summary: "如果你后续在语音备忘录中裁剪或重新编辑了同一条录音，Clerk 会检测到音频内容变化并重新处理。",
+                            detail: "未开启时，同一条已处理录音不会因为源文件变化而自动重跑。"
+                        )
+                    }
+                    .onChange(of: viewModel.config.reprocessOnHashChange) { _, _ in
+                        viewModel.autoSaveNow()
+                    }
                 }
             }
 
@@ -131,7 +137,7 @@ struct GeneralSettingsView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 52, height: 52)
                     VStack(alignment: .leading, spacing: 3) {
-                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
+                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
                         Text("Clerk（书记员）")
                             .font(.headline)
                         Text("v\(appVersion) · Pure Swift · Native macOS 14+")
@@ -302,14 +308,16 @@ struct ModelsAudioSettingsView: View {
                         viewModel.autoSaveNow()
                     }
 
-                Toggle("启用字词级时间戳对齐", isOn: $viewModel.config.enableForcedAligner)
-                    .onChange(of: viewModel.config.enableForcedAligner) { _, _ in
-                        viewModel.autoSaveNow()
-                    }
-
-                Text("开启字词级时间戳对齐可显著提升说话人与字幕分段匹配的精准度。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Toggle(isOn: $viewModel.config.enableForcedAligner) {
+                    ClerkLabelWithTip(
+                        title: "启用字词级时间戳对齐",
+                        summary: "为每个识别出的字词补充精确时间戳，显著提升说话人与字幕分段的匹配准确度。",
+                        detail: "依赖本地强制对齐模型，处理耗时略微增加，建议保持开启。"
+                    )
+                }
+                .onChange(of: viewModel.config.enableForcedAligner) { _, _ in
+                    viewModel.autoSaveNow()
+                }
             }
 
             Section {
@@ -331,9 +339,15 @@ struct ModelsAudioSettingsView: View {
                         }
                     }
 
-                    Picker("Worker 内存管理模式", selection: workerResidentBinding) {
+                    Picker(selection: workerResidentBinding) {
                         Text("懒加载 + 空闲超时自动退出（释放内存）").tag(false)
                         Text("常驻内存不卸载").tag(true)
+                    } label: {
+                        ClerkLabelWithTip(
+                            title: "Worker 内存管理模式",
+                            summary: "控制本地语音识别进程在空闲时是否释放模型占用的内存。",
+                            detail: "• 懒加载 + 空闲退出：10 分钟无任务自动释放内存，适合日常轻度使用。\n• 常驻内存：连续处理多条录音无需重新加载模型，但会持续占用数 GB 内存。"
+                        )
                     }
 
                     TextField(
@@ -400,6 +414,16 @@ struct RemoteAISettingsView: View {
         case glossary
         case summaryPrompt
         case chunkLimit
+        case agentBinaryPath
+        case agentModel
+        case agentTimeout
+    }
+
+    private var executionModeBinding: Binding<AIExecutionMode> {
+        Binding(
+            get: { viewModel.config.ai.executionMode },
+            set: { viewModel.selectAIExecutionMode($0) }
+        )
     }
 
     private var aiProviderBinding: Binding<AIProviderPreset> {
@@ -422,198 +446,20 @@ struct RemoteAISettingsView: View {
 
     var body: some View {
         Form {
-            Section("AI 模型配置") {
-                Picker("模型服务商", selection: aiProviderBinding) {
-                    ForEach(AIProviderPreset.allCases) { preset in
-                        Text(preset.displayName).tag(preset)
-                    }
-                }
-
-                if let fixedURL = viewModel.config.ai.provider.fixedBaseURL {
-                    LabeledContent("Base URL") {
-                        Text(fixedURL)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                } else {
-                    TextField(
-                        "Base URL",
-                        text: $viewModel.config.ai.baseURL,
-                        prompt: Text("https://your-endpoint.example.com/v1")
-                    )
-                    .focused($focusedField, equals: .baseURL)
-                    .onSubmit {
-                        viewModel.autoSaveNow()
-                    }
-                }
-
-                LabeledContent("API Key") {
-                    RevealableSecretField(
-                        text: $viewModel.aiAPIKey,
-                        prompt: "请输入 API Key",
-                        onCommit: { viewModel.autoSaveNow() }
-                    )
-                }
-
-                TextField(
-                    "模型名称",
-                    text: $viewModel.config.ai.model,
-                    prompt: Text(viewModel.config.ai.provider.modelPlaceholder)
-                )
-                .focused($focusedField, equals: .model)
-                .onSubmit {
-                    viewModel.autoSaveNow()
-                }
-
-                HStack {
-                    Button("测试连接") {
-                        Task {
-                            await viewModel.testAIConnection()
-                        }
-                    }
-                    .buttonStyle(.clerkSecondary)
-                    .disabled(viewModel.isTestingAI || !viewModel.hasCompleteAICredentials)
-
-                    if viewModel.isTestingAI {
-                        ProgressView().controlSize(.small)
-                    } else if let result = viewModel.aiTestResult {
-                        Text(result)
-                            .font(.caption)
-                            .foregroundStyle(result.contains("成功") ? .green : .red)
-                    } else if viewModel.isAIConnectionVerified {
-                        Label("当前配置已通过连接验证", systemImage: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    }
-                }
-
-                Toggle("启用 AI 总结", isOn: aiSummaryEnabledBinding)
-                    .disabled(!viewModel.isAIConnectionVerified)
-
-                Text(
-                    viewModel.isAIConnectionVerified
-                        ? (viewModel.isAISummaryEnabled
-                            ? "已启用：转写完成后将调用当前模型生成会议总结；关闭后仅保留本地转写。"
-                            : "已关闭：当前仅使用本地模型转写，不会向远端发送文本。")
-                        : "请填写完整信息并点击「测试连接」验证通过。验证成功后将自动解锁并默认开启 AI 总结。"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-
-            Section("常用专有名词词表（ASR 纠错参考与保护）") {
-                HStack {
-                    let count = viewModel.config.ai.domainGlossary.count
-                    Text(count > 0 ? "已配置 \(count) 个词条" : "未配置")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            (count > 0 ? Color.accentColor : Color.secondary).opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(count > 0 ? Color.accentColor : Color.secondary)
-
-                    Spacer()
-
-                    Button("清空") {
-                        glossaryDraft = ""
-                        viewModel.config.ai.domainGlossary = []
-                        viewModel.autoSaveNow()
-                    }
-                    .buttonStyle(.clerkSecondary)
-                    .controlSize(.small)
-                    .disabled(viewModel.config.ai.domainGlossary.isEmpty && glossaryDraft.isEmpty)
-                }
-
-                TextEditor(text: $glossaryDraft)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 80, maxHeight: 120)
-                    .padding(4)
-                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
-                    )
-                    .focused($focusedField, equals: .glossary)
-                    .onChange(of: glossaryDraft) { _, newValue in
-                        guard hasLoadedGlossary else { return }
-                        let parsed = AIConfig.parseDomainGlossary(newValue)
-                        if parsed != viewModel.config.ai.domainGlossary {
-                            viewModel.config.ai.domainGlossary = parsed
-                        }
-                    }
-
-                Text("填写团队人名、产品名、项目名或行业术语（支持逗号、顿号或换行分隔）。AI 纠错阶段会优先参考这些词条，并保护它们不被误替换。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .disabled(!viewModel.isAISummaryEnabled)
-
-            Section("会议总结提示词（支持自定义）") {
-                HStack {
-                    let isCustom = viewModel.config.ai.isUsingCustomSummaryPrompt
-                    Text(isCustom ? "已自定义" : "系统默认")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            (isCustom ? Color.accentColor : Color.secondary).opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(isCustom ? Color.accentColor : Color.secondary)
-
-                    Spacer()
-
-                    Button("恢复默认") {
-                        viewModel.config.ai.customSummaryPrompt = nil
-                        viewModel.autoSaveNow()
-                    }
-                    .buttonStyle(.clerkSecondary)
-                    .controlSize(.small)
-                    .disabled(!isCustom)
-                }
-
-                TextEditor(text: summaryPromptBinding)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 160, maxHeight: 220)
-                    .padding(4)
-                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
-                    )
-                    .focused($focusedField, equals: .summaryPrompt)
-
-                Text("阶段 1–3（ASR 纠错、角色判定、段落合并）已改为结构化原语由系统托管以保证稳定与准确；此处仅调整「会议总结（文档 2）」的风格与结构偏好，输出格式协议会自动附加在末尾。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .disabled(!viewModel.isAISummaryEnabled)
-
-            Section {
-                ClerkDisclosureHeader(title: "高级选项", isExpanded: $showAdvanced)
-                if showAdvanced {
-                    HStack {
-                        Text("长文本分片字符上限")
-                        Spacer()
-                        TextField("15000", value: $viewModel.config.ai.chunkCharacterLimit, format: .number)
-                            .frame(width: 90)
-                            .multilineTextAlignment(.trailing)
-                            .focused($focusedField, equals: .chunkLimit)
-                            .onSubmit {
-                                viewModel.autoSaveNow()
-                            }
-                    }
-                }
-            }
-            .disabled(!viewModel.isAISummaryEnabled)
+            aiModeAndConfigSection
+            glossarySection
+            summaryPromptSection
+            advancedAISection
         }
         .formStyle(.grouped)
         .onAppear {
             glossaryDraft = viewModel.config.ai.formattedDomainGlossary
             hasLoadedGlossary = true
+        }
+        .task {
+            if viewModel.localAgentDetectedPath == nil {
+                await viewModel.refreshLocalAgentDetection()
+            }
         }
         .onChange(of: viewModel.config.ai.domainGlossary) { _, newValue in
             if AIConfig.parseDomainGlossary(glossaryDraft) != newValue {
@@ -623,10 +469,465 @@ struct RemoteAISettingsView: View {
         .onChange(of: focusedField) { oldValue, newValue in
             if oldValue != nil && oldValue != newValue {
                 viewModel.autoSaveNow()
+                if oldValue == .agentBinaryPath {
+                    Task { await viewModel.refreshLocalAgentDetection() }
+                }
             }
         }
         .onDisappear {
             Task { await viewModel.flushAutoSave() }
+        }
+    }
+
+    private var aiModeAndConfigSection: some View {
+        Section("AI 总结方式与配置") {
+            HStack {
+                ClerkLabelWithTip(
+                    title: "AI 总结方式",
+                    summary: "选择由云端模型 API 还是本机已安装的本地 Agent 生成会议总结。",
+                    detail: "• 云端模型 API：直连模型接口，速度快、按量计费。\n• 本地 Agent：复用本机已登录的 Agent 工具，无需单独配置 API Key。"
+                )
+                Spacer()
+                ClerkSegmentedControl(
+                    selection: executionModeBinding,
+                    options: AIExecutionMode.allCases,
+                    title: \.displayName
+                )
+            }
+
+            if viewModel.config.ai.executionMode == .remoteAPI {
+                remoteAPIConfigControls
+            } else {
+                localAgentConfigControls
+            }
+
+            Toggle(isOn: aiSummaryEnabledBinding) {
+                if viewModel.config.ai.executionMode == .localAgent {
+                    ClerkLabelWithTip(
+                        title: "启用 AI 总结",
+                        summary: "转写完成后调用本机 Agent 进行纠错、说话人归并并生成结构化会议总结。",
+                        detail: "关闭后仅在本地完成转写并保存对话原文，不会调用本地 Agent。",
+                        caution: "每次总结会消耗对应 Agent 账号的订阅额度。"
+                    )
+                } else {
+                    ClerkLabelWithTip(
+                        title: "启用 AI 总结",
+                        summary: "转写完成后调用当前 AI 模型进行纠错、说话人归并并生成结构化会议总结。",
+                        detail: "关闭后仅在本地完成转写并保存对话原文，不会向远端发送任何文本。"
+                    )
+                }
+            }
+            .disabled(!viewModel.isAIConnectionVerified)
+
+            if !viewModel.isAIConnectionVerified {
+                let bannerMessage = viewModel.config.ai.executionMode == .localAgent
+                    ? "请确认本地 Agent 已安装并点击「测试连接」，验证通过后即可开启 AI 总结。"
+                    : "请填写完整配置并点击「测试连接」，验证通过后即可开启 AI 总结。"
+                ClerkInlineTipBanner(tone: .info, message: bannerMessage)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var remoteAPIConfigControls: some View {
+        Picker("模型服务商", selection: aiProviderBinding) {
+            ForEach(AIProviderPreset.allCases) { preset in
+                Text(preset.displayName).tag(preset)
+            }
+        }
+
+        if let fixedURL = viewModel.config.ai.provider.fixedBaseURL {
+            LabeledContent("Base URL") {
+                Text(fixedURL)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        } else {
+            TextField(
+                "Base URL",
+                text: $viewModel.config.ai.baseURL,
+                prompt: Text("https://your-endpoint.example.com/v1")
+            )
+            .focused($focusedField, equals: .baseURL)
+            .onSubmit {
+                viewModel.autoSaveNow()
+            }
+        }
+
+        LabeledContent("API Key") {
+            RevealableSecretField(
+                text: $viewModel.aiAPIKey,
+                prompt: "请输入 API Key",
+                onCommit: { viewModel.autoSaveNow() }
+            )
+        }
+
+        TextField(
+            "模型名称",
+            text: $viewModel.config.ai.model,
+            prompt: Text(viewModel.config.ai.provider.modelPlaceholder)
+        )
+        .focused($focusedField, equals: .model)
+        .onSubmit {
+            viewModel.autoSaveNow()
+        }
+
+        testConnectionRow(isDisabled: viewModel.isTestingAI || !viewModel.hasCompleteAICredentials)
+    }
+
+    private var localAgentProviderBinding: Binding<LocalAgentProvider> {
+        Binding(
+            get: { viewModel.config.ai.localAgent.provider },
+            set: { viewModel.selectLocalAgentProvider($0) }
+        )
+    }
+
+    @ViewBuilder
+    private var localAgentConfigControls: some View {
+        let provider = viewModel.config.ai.localAgent.provider
+
+        Picker("本地 Agent", selection: localAgentProviderBinding) {
+            ForEach(LocalAgentProvider.allCases) { item in
+                Text(item.displayName).tag(item)
+            }
+        }
+
+        if viewModel.isDetectingLocalAgent {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在检测本地 Agent 环境…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let detectedPath = viewModel.localAgentDetectedPath {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Label(
+                        "已检测到 \(viewModel.localAgentDetectedVersion ?? provider.binaryName)",
+                        systemImage: viewModel.localAgentVersionOutdated
+                            ? "exclamationmark.triangle.fill"
+                            : "checkmark.circle.fill"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(viewModel.localAgentVersionOutdated ? .orange : .green)
+
+                    Text(detectedPath)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+
+                    Spacer()
+
+                    Button("在终端更新") {
+                        viewModel.openLocalAgentCommandInTerminal(action: .update)
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.small)
+                    .help("打开系统终端运行：\(provider.updateCommand)")
+
+                    Button("重新检测") {
+                        Task { await viewModel.refreshLocalAgentDetection() }
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.small)
+                }
+
+                if viewModel.localAgentVersionOutdated {
+                    ClerkInlineTipBanner(
+                        tone: .warning,
+                        message: "当前 \(provider.displayName) CLI 版本偏旧（建议 ≥ \(provider.minimumRecommendedVersion ?? "")），在三方 API 鉴权等场景下可能出现 401 兼容问题，建议先更新。",
+                        actionTitle: "在终端更新"
+                    ) {
+                        viewModel.openLocalAgentCommandInTerminal(action: .update)
+                    }
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ClerkInlineTipBanner(
+                    tone: .info,
+                    message: "未检测到 \(provider.displayName) CLI（\(provider.binaryName)）。点击「在终端安装」或复制命令到终端运行；安装后在终端执行 `\(provider.loginCommand)` 完成登录，再点「重新检测」。"
+                )
+
+                HStack(spacing: 8) {
+                    Spacer()
+
+                    Button("在终端安装") {
+                        viewModel.openLocalAgentCommandInTerminal(action: .install)
+                    }
+                    .buttonStyle(.clerkPrimary)
+                    .controlSize(.small)
+                    .help("打开系统终端运行：\(provider.installCommand)")
+
+                    Button("复制命令") {
+                        viewModel.copyToClipboard(provider.installCommand)
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.small)
+
+                    Button("重新检测") {
+                        Task { await viewModel.refreshLocalAgentDetection() }
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.small)
+                }
+            }
+        }
+
+        if let feedback = viewModel.localAgentTerminalFeedback {
+            ClerkInlineTipBanner(tone: .info, message: feedback)
+        }
+
+        Toggle(isOn: $viewModel.config.ai.localAgent.allowArchiveReadAccess) {
+            let detail = provider == .codex
+                ? "Codex 模式下仅生成临时只读摘要副本供参考，不会授予真实归档目录访问或写入权限。"
+                : "仅授予只读权限，不会修改或删除你的任何文件。"
+            ClerkLabelWithTip(
+                title: "允许参考历史纪要（只读）",
+                summary: "允许本地 Agent 在总结时只读参考本地归档目录中的历史会议纪要，更容易识别熟人称呼与项目背景。",
+                detail: detail,
+                badge: "只读"
+            )
+        }
+        .onChange(of: viewModel.config.ai.localAgent.allowArchiveReadAccess) { _, _ in
+            viewModel.autoSaveNow()
+        }
+
+        if provider.supportsMCPToggle {
+            Toggle(isOn: $viewModel.config.ai.localAgent.allowMCPTools) {
+                ClerkLabelWithTip(
+                    title: "允许调用扩展工具（MCP）",
+                    summary: "允许本地 Agent 按其本机配置调用已启用的外部扩展工具或技能补充上下文。",
+                    caution: "开启后处理耗时可能增加；请仅在信任已配置工具的前提下开启。"
+                )
+            }
+            .onChange(of: viewModel.config.ai.localAgent.allowMCPTools) { _, _ in
+                viewModel.autoSaveNow()
+            }
+
+            if viewModel.config.ai.localAgent.allowMCPTools {
+                ClerkInlineTipBanner(
+                    tone: .warning,
+                    message: "已开启扩展工具（MCP）：Agent 将在沙箱内按你的本机配置调用工具，处理耗时可能增加。"
+                )
+            }
+        }
+
+        testConnectionRow(
+            isDisabled: viewModel.isTestingAI || viewModel.localAgentDetectedPath == nil
+        )
+    }
+
+    private func testConnectionRow(isDisabled: Bool) -> some View {
+        HStack {
+            Button("测试连接") {
+                Task {
+                    await viewModel.testAIConnection()
+                }
+            }
+            .buttonStyle(.clerkSecondary)
+            .disabled(isDisabled)
+
+            if viewModel.isTestingAI {
+                ProgressView().controlSize(.small)
+            } else if let result = viewModel.aiTestResult {
+                Text(result)
+                    .font(.caption)
+                    .foregroundStyle(result.contains("成功") ? .green : .red)
+            } else if viewModel.isAIConnectionVerified {
+                Label("当前配置已通过连接验证", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+        }
+    }
+
+    private var glossarySection: some View {
+        Section("常用专有名词词表（ASR 纠错参考与保护）") {
+            HStack {
+                let count = viewModel.config.ai.domainGlossary.count
+                Text(count > 0 ? "已配置 \(count) 个词条" : "未配置")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        (count > 0 ? Color.accentColor : Color.secondary).opacity(0.14),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(count > 0 ? Color.accentColor : Color.secondary)
+
+                ClerkInfoTip(
+                    title: "常用专有名词词表",
+                    summary: "填写团队人名、产品名、项目名或行业术语，支持逗号、顿号或换行分隔。",
+                    detail: "AI 纠错阶段会优先参考这些词条还原同音误识别，并保护它们不被误替换。"
+                )
+
+                Spacer()
+
+                Button("清空") {
+                    glossaryDraft = ""
+                    viewModel.config.ai.domainGlossary = []
+                    viewModel.autoSaveNow()
+                }
+                .buttonStyle(.clerkSecondary)
+                .controlSize(.small)
+                .disabled(viewModel.config.ai.domainGlossary.isEmpty && glossaryDraft.isEmpty)
+            }
+
+            TextEditor(text: $glossaryDraft)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 80, maxHeight: 120)
+                .padding(4)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+                )
+                .focused($focusedField, equals: .glossary)
+                .onChange(of: glossaryDraft) { _, newValue in
+                    guard hasLoadedGlossary else { return }
+                    let parsed = AIConfig.parseDomainGlossary(newValue)
+                    if parsed != viewModel.config.ai.domainGlossary {
+                        viewModel.config.ai.domainGlossary = parsed
+                    }
+                }
+        }
+        .disabled(!viewModel.isAISummaryEnabled)
+    }
+
+    private var summaryPromptSection: some View {
+        Section("会议总结提示词（支持自定义）") {
+            HStack {
+                let isCustom = viewModel.config.ai.isUsingCustomSummaryPrompt
+                Text(isCustom ? "已自定义" : "系统默认")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        (isCustom ? Color.accentColor : Color.secondary).opacity(0.14),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(isCustom ? Color.accentColor : Color.secondary)
+
+                ClerkInfoTip(
+                    title: "会议总结提示词",
+                    summary: "自定义「会议总结（文档 2）」的风格、重点与结构偏好。",
+                    detail: "阶段 1–3（ASR 纠错、角色判定、段落合并）由系统托管以保证稳定与高保真；输出格式协议会自动附加在提示词末尾。"
+                )
+
+                Spacer()
+
+                Button("恢复默认") {
+                    viewModel.config.ai.customSummaryPrompt = nil
+                    viewModel.autoSaveNow()
+                }
+                .buttonStyle(.clerkSecondary)
+                .controlSize(.small)
+                .disabled(!isCustom)
+            }
+
+            TextEditor(text: summaryPromptBinding)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 160, maxHeight: 220)
+                .padding(4)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+                )
+                .focused($focusedField, equals: .summaryPrompt)
+        }
+        .disabled(!viewModel.isAISummaryEnabled)
+    }
+
+    private var advancedAISection: some View {
+        Section {
+            ClerkDisclosureHeader(title: "高级选项", isExpanded: $showAdvanced)
+            if showAdvanced {
+                if viewModel.config.ai.executionMode == .remoteAPI {
+                    HStack {
+                        ClerkLabelWithTip(
+                            title: "长文本分片字符上限",
+                            summary: "控制单次发给 AI 进行纠错的分片最大字符数。",
+                            detail: "数值越小并发分片越多、单次响应更快；数值越大上下文更完整，但需要模型支持更长输出。"
+                        )
+                        Spacer()
+                        TextField("15000", value: $viewModel.config.ai.chunkCharacterLimit, format: .number)
+                            .frame(width: 90)
+                            .multilineTextAlignment(.trailing)
+                            .focused($focusedField, equals: .chunkLimit)
+                            .onSubmit {
+                                viewModel.autoSaveNow()
+                            }
+                    }
+                } else {
+                    let provider = viewModel.config.ai.localAgent.provider
+                    LabeledContent {
+                        TextField(
+                            "",
+                            text: $viewModel.config.ai.localAgent.customBinaryPath,
+                            prompt: Text(provider.defaultBinaryExamplePath)
+                        )
+                        .focused($focusedField, equals: .agentBinaryPath)
+                        .onSubmit {
+                            viewModel.autoSaveNow()
+                            Task { await viewModel.refreshLocalAgentDetection() }
+                        }
+                    } label: {
+                        ClerkLabelWithTip(
+                            title: "自定义 CLI 路径（可选）",
+                            summary: "仅当 \(provider.binaryName) 未安装在默认目录（如 ~/.local/bin 或 /opt/homebrew/bin）时才需要填写。",
+                            detail: "留空时 Clerk 会自动探测系统常见安装位置。"
+                        )
+                    }
+
+                    HStack {
+                        ClerkLabelWithTip(
+                            title: "指定模型（可选）",
+                            summary: provider == .codex
+                                ? "向 codex 传递 -m 参数指定推理模型。"
+                                : "向 agy 传递 --model 参数指定推理模型。",
+                            detail: "留空则使用你在 \(provider.binaryName) 中配置的默认模型。"
+                        )
+                        Spacer()
+                        TextField(
+                            "留空使用默认",
+                            text: $viewModel.config.ai.localAgent.model,
+                            prompt: Text("留空使用默认")
+                        )
+                        .frame(width: 180)
+                        .multilineTextAlignment(.trailing)
+                        .focused($focusedField, equals: .agentModel)
+                        .onSubmit {
+                            viewModel.autoSaveNow()
+                        }
+                    }
+
+                    HStack {
+                        ClerkLabelWithTip(
+                            title: "执行超时上限（秒）",
+                            summary: "单条录音交给本地 Agent 总结的最长等待时间，范围 60–1800 秒。",
+                            detail: "超时后会自动终止子进程并标记失败，你可以随时重试或切回云端 API。"
+                        )
+                        Spacer()
+                        TextField(
+                            "300",
+                            value: $viewModel.config.ai.localAgent.timeoutSeconds,
+                            format: .number
+                        )
+                        .frame(width: 90)
+                        .multilineTextAlignment(.trailing)
+                        .focused($focusedField, equals: .agentTimeout)
+                        .onSubmit {
+                            viewModel.config.ai.localAgent.timeoutSeconds = max(60, min(1800, viewModel.config.ai.localAgent.timeoutSeconds))
+                            viewModel.autoSaveNow()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -769,11 +1070,13 @@ struct PushSettingsView: View {
     @ViewBuilder
     private var feishuSections: some View {
         Section("接入方式") {
-            Toggle("启用飞书推送", isOn: providerEnabledBinding(for: .feishu))
-
-            Text("多个推送工具互斥，同时仅可启用一个推送工具；开启当前工具将自动关闭其他工具。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Toggle(isOn: providerEnabledBinding(for: .feishu)) {
+                ClerkLabelWithTip(
+                    title: "启用飞书推送",
+                    summary: "录音完成 AI 总结后自动推送到飞书。",
+                    detail: "多个推送工具互斥，同时仅可启用一个；开启当前工具会自动关闭其他推送工具。"
+                )
+            }
 
             Picker("模式", selection: $viewModel.config.feishu.mode) {
                 Text("群机器人 Webhook（10 秒免建应用，仅推卡片）")

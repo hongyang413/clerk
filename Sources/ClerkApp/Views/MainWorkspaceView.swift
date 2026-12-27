@@ -259,7 +259,7 @@ struct MainWorkspaceView: View {
 
     private var aiStatusHelp: String {
         if viewModel.isAISummaryEnabled {
-            return "\(viewModel.config.ai.provider.displayName) · \(viewModel.config.ai.model)（点击前往 AI 总结配置）"
+            return "\(viewModel.activeAIStatusDescription)（点击前往 AI 总结配置）"
         }
         if viewModel.isAIConnectionVerified && viewModel.config.localOnlyMode {
             return "AI 总结已关闭，点击前往开启"

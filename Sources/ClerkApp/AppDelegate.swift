@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let viewModel = AppViewModel()
+    private let previewWindowManager = MarkdownPreviewWindowManager()
 
     private var statusItem: NSStatusItem?
     private var statusPopover: NSPopover?
@@ -13,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppIconProvider.applyRuntimeIconIfNeeded()
+        setupPreviewWindowWiring()
         setupStatusItem()
         setupMainWindow()
         startStatusObservation()
@@ -21,6 +23,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task {
             await viewModel.bootstrapIfNeeded()
         }
+    }
+
+    private func setupPreviewWindowWiring() {
+        previewWindowManager.onVisibilityChanged = { [weak self] in
+            self?.syncActivationPolicy()
+        }
+        viewModel.onOpenMarkdownPreview = { [weak self] record, preferredTab in
+            guard let self else { return }
+            self.closeStatusPopover()
+            NSApp.setActivationPolicy(.regular)
+            if let icon = AppIconProvider.loadNSImage() {
+                NSApp.applicationIconImage = icon
+            }
+            self.previewWindowManager.openPreview(
+                for: record,
+                preferredTab: preferredTab,
+                viewModel: self.viewModel
+            )
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        viewModel.onRecordingsDeleted = { [weak self] ids in
+            self?.previewWindowManager.closePreview(for: ids)
+        }
+    }
+
+    private func syncActivationPolicy() {
+        let shouldShowInDock = (mainWindow?.isVisible == true) || previewWindowManager.hasVisibleWindows
+        NSApp.setActivationPolicy(shouldShowInDock ? .regular : .accessory)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -76,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func hideMainWindow() {
         mainWindow?.orderOut(nil)
-        NSApp.setActivationPolicy(.accessory)
+        syncActivationPolicy()
     }
 
     func openSettingsInMainWindow() {

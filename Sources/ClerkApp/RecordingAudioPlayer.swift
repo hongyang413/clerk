@@ -4,18 +4,30 @@ import Observation
 
 @MainActor
 @Observable
-final class RecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
-    var activeRecordingID: String?
-    var isPlaying: Bool = false
-    var currentTime: TimeInterval = 0
-    var duration: TimeInterval = 0
-    var errorMessage: String?
+public final class RecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
+    public enum PlaybackOrigin: Equatable, Sendable {
+        case rawList
+        case previewWindow(recordingID: String)
+    }
+
+    public var activeRecordingID: String?
+    public var activeOrigin: PlaybackOrigin?
+    public var isPlaying: Bool = false
+    public var currentTime: TimeInterval = 0
+    public var duration: TimeInterval = 0
+    public var errorMessage: String?
 
     private var player: AVAudioPlayer?
     private var progressTimer: Timer?
 
-    func togglePlayback(recordingID: String, primaryPath: String, fallbackURL: URL? = nil) {
+    public func togglePlayback(
+        recordingID: String,
+        primaryPath: String,
+        fallbackURL: URL? = nil,
+        origin: PlaybackOrigin = .rawList
+    ) {
         if activeRecordingID == recordingID, let player {
+            activeOrigin = origin
             if player.isPlaying {
                 player.pause()
                 isPlaying = false
@@ -28,6 +40,51 @@ final class RecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
             return
         }
 
+        _ = loadAndPlay(
+            recordingID: recordingID,
+            primaryPath: primaryPath,
+            fallbackURL: fallbackURL,
+            initialTime: 0,
+            origin: origin
+        )
+    }
+
+    public func seekAndPlay(
+        recordingID: String,
+        primaryPath: String,
+        fallbackURL: URL? = nil,
+        to time: TimeInterval,
+        origin: PlaybackOrigin
+    ) {
+        if activeRecordingID == recordingID, let player {
+            let clamped = min(max(time, 0), max(duration, 0))
+            player.currentTime = clamped
+            currentTime = clamped
+            activeOrigin = origin
+            if !player.isPlaying {
+                player.play()
+            }
+            isPlaying = true
+            startTimer()
+            return
+        }
+
+        _ = loadAndPlay(
+            recordingID: recordingID,
+            primaryPath: primaryPath,
+            fallbackURL: fallbackURL,
+            initialTime: time,
+            origin: origin
+        )
+    }
+
+    private func loadAndPlay(
+        recordingID: String,
+        primaryPath: String,
+        fallbackURL: URL?,
+        initialTime: TimeInterval,
+        origin: PlaybackOrigin
+    ) -> Bool {
         stop()
 
         let resolvedURL: URL?
@@ -42,54 +99,67 @@ final class RecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
 
         guard let url = resolvedURL else {
             activeRecordingID = recordingID
+            activeOrigin = origin
             isPlaying = false
             currentTime = 0
             duration = 0
             errorMessage = "原音频文件不可用（可能已在语音备忘录中删除或尚未从 iCloud 下载）"
-            return
+            return false
         }
 
         do {
             let newPlayer = try AVAudioPlayer(contentsOf: url)
             newPlayer.delegate = self
             newPlayer.prepareToPlay()
+            let clamped = min(max(initialTime, 0), max(newPlayer.duration, 0))
+            newPlayer.currentTime = clamped
             player = newPlayer
             activeRecordingID = recordingID
+            activeOrigin = origin
             duration = newPlayer.duration
-            currentTime = 0
+            currentTime = clamped
             errorMessage = nil
             newPlayer.play()
             isPlaying = true
             startTimer()
+            return true
         } catch {
             activeRecordingID = recordingID
+            activeOrigin = origin
             isPlaying = false
             currentTime = 0
             duration = 0
             errorMessage = "无法播放音频：\(error.localizedDescription)"
+            return false
         }
     }
 
-    func seek(to time: TimeInterval) {
+    public func seek(to time: TimeInterval) {
         guard let player else { return }
         let clamped = min(max(time, 0), duration)
         player.currentTime = clamped
         currentTime = clamped
     }
 
-    func stop() {
+    public func stop() {
         stopTimer()
         player?.stop()
         player = nil
         activeRecordingID = nil
+        activeOrigin = nil
         isPlaying = false
         currentTime = 0
         duration = 0
         errorMessage = nil
     }
 
-    func stopIfPlaying(ids: [String]) {
+    public func stopIfPlaying(ids: [String]) {
         guard let activeRecordingID, ids.contains(activeRecordingID) else { return }
+        stop()
+    }
+
+    public func stopIfOrigin(_ origin: PlaybackOrigin) {
+        guard activeOrigin == origin else { return }
         stop()
     }
 
@@ -114,7 +184,7 @@ final class RecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         progressTimer = nil
     }
 
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    public nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.stopTimer()

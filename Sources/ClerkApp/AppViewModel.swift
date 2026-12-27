@@ -85,6 +85,13 @@ public enum RecordingDeletionMode: Sendable {
     case hideFromLibrary
 }
 
+public enum MarkdownPreviewTab: String, CaseIterable, Identifiable, Sendable {
+    case summary = "会议总结"
+    case dialogue = "对话实录"
+
+    public var id: String { rawValue }
+}
+
 private actor LLMDebugRecorder {
     private let directoryURL: URL
     private var exchanges: [LLMDebugExchange] = []
@@ -177,8 +184,33 @@ private final class DynamicPostProcessor: PostProcessor, Sendable {
         context: RecordingContext
     ) async throws -> MeetingArtifact {
         let config = await configProvider()
+        if config.localOnlyMode {
+            return try await PassthroughPostProcessor().process(transcript: transcript, context: context)
+        }
+
+        if config.ai.executionMode == .localAgent {
+            guard config.ai.localAgent.isConnectionVerified,
+                  let executablePath = LocalAgentBinaryResolver.resolveExecutablePath(
+                      for: config.ai.localAgent.provider,
+                      customPath: config.ai.localAgent.customBinaryPath
+                  ) else {
+                return try await PassthroughPostProcessor().process(transcript: transcript, context: context)
+            }
+            let archiveDir = config.ai.localAgent.allowArchiveReadAccess
+                ? PipelineCoordinator.resolvedArchiveRoot(config: config)
+                : nil
+            let processor = LocalAgentPostProcessor(
+                config: config.ai.localAgent,
+                archiveDirectoryURL: archiveDir,
+                summaryPrompt: config.ai.effectiveSummaryPrompt,
+                domainGlossary: config.ai.domainGlossary,
+                resolvedExecutableOverride: executablePath
+            )
+            return try await processor.process(transcript: transcript, context: context)
+        }
+
         let activeProfile = config.ai.profile(for: config.ai.provider)
-        if config.localOnlyMode || !activeProfile.isConnectionVerified {
+        if !activeProfile.isConnectionVerified {
             return try await PassthroughPostProcessor().process(transcript: transcript, context: context)
         }
 
@@ -251,6 +283,10 @@ public final class AppViewModel {
         var feishuWebhookSecret: String
     }
 
+    public let audioPlayer = RecordingAudioPlayer()
+    public var onOpenMarkdownPreview: ((RecordingRecord, MarkdownPreviewTab?) -> Void)?
+    public var onRecordingsDeleted: (([String]) -> Void)?
+
     public var selectedSection: MainSection = .recordings
     public var hasFinishedInitialBootstrap: Bool = false
     public var hasCompletedOnboardingWizard: Bool = false
@@ -316,7 +352,10 @@ public final class AppViewModel {
     }
 
     public var isAIConfiguredForResummarize: Bool {
-        hasCompleteAICredentials
+        if config.ai.executionMode == .localAgent {
+            return isLocalAgentConnectionVerified
+        }
+        return hasCompleteAICredentials
     }
 
     public var isFeishuConfiguredForPush: Bool {
@@ -348,6 +387,12 @@ public final class AppViewModel {
 
     public var isTestingAI: Bool = false
     public var aiTestResult: String?
+    public var localAgentDetectedPath: String?
+    public var localAgentDetectedVersion: String?
+    public var localAgentVersionOutdated: Bool = false
+    public var isDetectingLocalAgent: Bool = false
+    public var localAgentTerminalFeedback: String?
+    private var verifiedLocalAgentSignature: String?
     private var verifiedAIConnectionSignatures: [AIProviderPreset: String] = [:]
     public var verifiedAIConnectionSignature: String? {
         verifiedAIConnectionSignatures[config.ai.provider]
@@ -429,8 +474,40 @@ public final class AppViewModel {
         )
     }
 
-    public var isAIConnectionVerified: Bool {
+    public static func localAgentConnectionSignature(
+        config: LocalAgentConfig,
+        resolvedBinaryPath: String?
+    ) -> String {
+        [
+            config.provider.rawValue,
+            config.customBinaryPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            resolvedBinaryPath ?? "",
+            config.model.trimmingCharacters(in: .whitespacesAndNewlines),
+        ].joined(separator: "|")
+    }
+
+    public var currentLocalAgentSignature: String {
+        Self.localAgentConnectionSignature(
+            config: config.ai.localAgent,
+            resolvedBinaryPath: localAgentDetectedPath
+        )
+    }
+
+    public var isRemoteAIConnectionVerified: Bool {
         hasCompleteAICredentials && verifiedAIConnectionSignatures[config.ai.provider] == currentAIConnectionSignature
+    }
+
+    public var isLocalAgentConnectionVerified: Bool {
+        localAgentDetectedPath != nil
+            && config.ai.localAgent.isConnectionVerified
+            && verifiedLocalAgentSignature == currentLocalAgentSignature
+    }
+
+    public var isAIConnectionVerified: Bool {
+        if config.ai.executionMode == .localAgent {
+            return isLocalAgentConnectionVerified
+        }
+        return isRemoteAIConnectionVerified
     }
 
     public var isAISummaryEnabled: Bool {
@@ -439,6 +516,17 @@ public final class AppViewModel {
 
     public var isAIReady: Bool {
         isAISummaryEnabled
+    }
+
+    public var activeAIStatusDescription: String {
+        if config.ai.executionMode == .localAgent {
+            let trimmedModel = config.ai.localAgent.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedModel.isEmpty {
+                return "本地 Agent · \(config.ai.localAgent.provider.displayName)"
+            }
+            return "本地 Agent · \(config.ai.localAgent.provider.displayName) · \(trimmedModel)"
+        }
+        return "\(config.ai.provider.displayName) · \(config.ai.model)"
     }
 
     public var effectiveAIModeLabel: String {
@@ -451,11 +539,86 @@ public final class AppViewModel {
         return "AI 未配置（当前仅本地）"
     }
 
+    public func refreshLocalAgentDetection() async {
+        isDetectingLocalAgent = true
+        defer { isDetectingLocalAgent = false }
+        let detection = await LocalAgentBinaryResolver.detect(
+            provider: config.ai.localAgent.provider,
+            customPath: config.ai.localAgent.customBinaryPath
+        )
+        localAgentDetectedPath = detection.executablePath
+        localAgentDetectedVersion = detection.version
+        localAgentVersionOutdated = detection.isVersionOutdated
+        if detection.executablePath != nil {
+            localAgentTerminalFeedback = nil
+        }
+        if detection.executablePath != nil
+            && config.ai.localAgent.isConnectionVerified
+            && verifiedLocalAgentSignature == nil {
+            verifiedLocalAgentSignature = currentLocalAgentSignature
+        }
+    }
+
+    public func selectLocalAgentProvider(_ provider: LocalAgentProvider) {
+        guard provider != config.ai.localAgent.provider else { return }
+        config.ai.localAgent.provider = provider
+        config.ai.localAgent.isConnectionVerified = false
+        verifiedLocalAgentSignature = nil
+        aiTestResult = nil
+        localAgentTerminalFeedback = nil
+        localAgentVersionOutdated = false
+        localAgentDetectedPath = nil
+        localAgentDetectedVersion = nil
+        autoSaveNow()
+        Task { await refreshLocalAgentDetection() }
+    }
+
+    public func openLocalAgentCommandInTerminal(action: LocalAgentCLIAction) {
+        let provider = config.ai.localAgent.provider
+        let cmd = LocalAgentTerminalScript.command(for: provider, action: action)
+        let terminalURL = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
+
+        guard FileManager.default.fileExists(atPath: terminalURL.path) else {
+            copyToClipboard(cmd)
+            localAgentTerminalFeedback = "无法自动打开系统终端，已将命令复制到剪贴板，请手动打开终端粘贴运行。"
+            return
+        }
+
+        do {
+            let scriptURL = try LocalAgentTerminalScript.writeTemporaryScript(for: provider, action: action)
+            let configuration = NSWorkspace.OpenConfiguration()
+            NSWorkspace.shared.open([scriptURL], withApplicationAt: terminalURL, configuration: configuration) { [weak self] _, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if error != nil {
+                        self.copyToClipboard(cmd)
+                        self.localAgentTerminalFeedback = "无法自动打开系统终端，已将命令复制到剪贴板，请手动打开终端粘贴运行。"
+                    } else {
+                        self.localAgentTerminalFeedback = "已在系统终端打开 \(provider.displayName) \(action.displayTitle)命令，完成后请返回此处点击「重新检测」。"
+                    }
+                }
+            }
+        } catch {
+            copyToClipboard(cmd)
+            localAgentTerminalFeedback = "无法自动打开系统终端，已将命令复制到剪贴板，请手动打开终端粘贴运行。"
+        }
+    }
+
+    public func selectAIExecutionMode(_ mode: AIExecutionMode) {
+        guard mode != config.ai.executionMode else { return }
+        config.ai.executionMode = mode
+        aiTestResult = nil
+        if mode == .localAgent {
+            Task { await refreshLocalAgentDetection() }
+        }
+        autoSaveNow()
+    }
+
     public func selectAIProvider(_ provider: AIProviderPreset) {
         guard provider != config.ai.provider else { return }
         let previousProvider = config.ai.provider
         aiAPIKeysByProvider[previousProvider] = aiAPIKey
-        let previousVerified = isAIConnectionVerified
+        let previousVerified = isRemoteAIConnectionVerified
         if !previousVerified {
             verifiedAIConnectionSignatures.removeValue(forKey: previousProvider)
         }
@@ -569,7 +732,11 @@ public final class AppViewModel {
             }
         }
         verifiedAIConnectionSignatures = rebuiltVerifiedSignatures
-        config.ai.syncCurrentProviderProfile(isVerified: isAIConnectionVerified)
+        config.ai.syncCurrentProviderProfile(isVerified: isRemoteAIConnectionVerified)
+        await refreshLocalAgentDetection()
+        if config.ai.localAgent.isConnectionVerified && localAgentDetectedPath != nil {
+            verifiedLocalAgentSignature = currentLocalAgentSignature
+        }
         savedSettingsSnapshot = currentSettingsSnapshot
 
         do {
@@ -912,6 +1079,7 @@ public final class AppViewModel {
         guard let stateStore, !ids.isEmpty else { return }
         var deletedCount = 0
         var skippedRunningCount = 0
+        var deletedIDs: [String] = []
 
         for id in ids {
             guard let record = try? await stateStore.recording(id: id) else { continue }
@@ -956,9 +1124,15 @@ public final class AppViewModel {
                     _ = try await stateStore.hideRecording(id: id)
                 }
                 deletedCount += 1
+                deletedIDs.append(id)
             } catch {
                 lastError = "删除记录失败: \(error.localizedDescription)"
             }
+        }
+
+        if !deletedIDs.isEmpty {
+            audioPlayer.stopIfPlaying(ids: deletedIDs)
+            onRecordingsDeleted?(deletedIDs)
         }
 
         await refreshRecordings()
@@ -1078,6 +1252,42 @@ public final class AppViewModel {
 
     public func retryFailedDeliveries(recordingID: String) async {
         await reprocessRecording(id: recordingID, forceFresh: false)
+    }
+
+    public func previewRecording(_ record: RecordingRecord, preferredTab: MarkdownPreviewTab? = nil) {
+        if let onOpenMarkdownPreview {
+            onOpenMarkdownPreview(record, preferredTab)
+            return
+        }
+        openDefaultExternalMarkdown(for: record)
+    }
+
+    public func openDefaultExternalMarkdown(for record: RecordingRecord) {
+        if let summaryPath = summaryMarkdownPath(for: record) {
+            openLocalMarkdown(path: summaryPath)
+        } else if let dialoguePath = dialogueMarkdownPath(for: record) {
+            openLocalMarkdown(path: dialoguePath)
+        }
+    }
+
+    public func copyRichMarkdownToClipboard(_ markdown: String) {
+        let html = MarkdownHTMLRenderer.renderClipboardHTMLFragment(markdown: markdown)
+        let plainText = MarkdownHTMLRenderer.renderPlainText(markdown: markdown)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(html, forType: .html)
+        item.setString(plainText, forType: .string)
+        pasteboard.writeObjects([item])
+    }
+
+    public func workspaceAudioFallbackURL(for record: RecordingRecord) -> URL? {
+        guard let workspace = workspaceDirectoryURL(for: record) else { return nil }
+        let exts: Set<String> = ["m4a", "wav", "mp3", "caf", "aac"]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: workspace, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        return files.first(where: { exts.contains($0.pathExtension.lowercased()) })
     }
 
     public func openLocalMarkdown(path: String) {
@@ -1263,10 +1473,15 @@ public final class AppViewModel {
         saveStatusResetTask?.cancel()
         saveStatus = .saving
         aiAPIKeysByProvider[config.ai.provider] = aiAPIKey
-        if !isAIConnectionVerified {
+        if !isRemoteAIConnectionVerified {
             verifiedAIConnectionSignatures.removeValue(forKey: config.ai.provider)
         }
-        config.ai.syncCurrentProviderProfile(isVerified: isAIConnectionVerified)
+        config.ai.syncCurrentProviderProfile(isVerified: isRemoteAIConnectionVerified)
+        if verifiedLocalAgentSignature != currentLocalAgentSignature || localAgentDetectedPath == nil {
+            if config.ai.executionMode == .localAgent && !isLocalAgentConnectionVerified {
+                config.ai.localAgent.isConnectionVerified = false
+            }
+        }
         do {
             try await configStore.save(config)
             for preset in AIProviderPreset.allCases {
@@ -1357,6 +1572,44 @@ public final class AppViewModel {
         isTestingAI = true
         aiTestResult = nil
         defer { isTestingAI = false }
+
+        if config.ai.executionMode == .localAgent {
+            localAgentTerminalFeedback = nil
+            await refreshLocalAgentDetection()
+            guard let executablePath = localAgentDetectedPath else {
+                config.ai.localAgent.isConnectionVerified = false
+                verifiedLocalAgentSignature = nil
+                aiTestResult = "连接失败: 未检测到 \(config.ai.localAgent.provider.displayName) CLI"
+                return
+            }
+
+            let processor = LocalAgentPostProcessor(
+                config: config.ai.localAgent,
+                summaryPrompt: config.ai.effectiveSummaryPrompt,
+                domainGlossary: config.ai.domainGlossary,
+                resolvedExecutableOverride: executablePath
+            )
+            do {
+                let outcome = try await processor.testConnection()
+                let versionText = outcome.version ?? localAgentDetectedVersion ?? config.ai.localAgent.provider.binaryName
+                if let version = outcome.version {
+                    localAgentDetectedVersion = version
+                }
+                config.ai.localAgent.isConnectionVerified = true
+                verifiedLocalAgentSignature = currentLocalAgentSignature
+                config.localOnlyMode = false
+                let elapsedSeconds = String(format: "%.1f", Double(outcome.durationMs) / 1000.0)
+                aiTestResult = "连接成功（\(config.ai.localAgent.provider.displayName) \(versionText) · \(elapsedSeconds)s），已默认启用 AI 总结"
+                if !needsOnboarding {
+                    await saveConfig()
+                }
+            } catch {
+                config.ai.localAgent.isConnectionVerified = false
+                verifiedLocalAgentSignature = nil
+                aiTestResult = "连接失败: \(error.localizedDescription)"
+            }
+            return
+        }
 
         let trimmedURL = config.ai.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let baseURL = URL(string: trimmedURL),

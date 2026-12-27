@@ -333,4 +333,64 @@ struct ClerkConfigStoreTests {
         #expect(decoded.baseURL == "https://proxy.example.com/v1")
         #expect(decoded.model == "my-custom-model")
     }
+
+    @Test("AIConfig executionMode and localAgent backward-compatible decoding and round-trip")
+    func aiConfigLocalAgentRoundTrip() throws {
+        let legacyJSON = """
+        {
+          "provider": "deepseek",
+          "baseURL": "https://api.deepseek.com/v1",
+          "model": "deepseek-chat"
+        }
+        """
+        let legacy = try JSONDecoder().decode(AIConfig.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.executionMode == .remoteAPI)
+        #expect(legacy.localAgent.provider == .antigravity)
+        #expect(legacy.localAgent.allowArchiveReadAccess == true)
+        #expect(legacy.localAgent.allowMCPTools == false)
+        #expect(legacy.localAgent.timeoutSeconds == 300)
+        #expect(legacy.localAgent.isConnectionVerified == false)
+
+        let configured = AIConfig(
+            executionMode: .localAgent,
+            localAgent: LocalAgentConfig(
+                provider: .antigravity,
+                customBinaryPath: "/Users/test/.local/bin/agy",
+                model: "gemini-4-hydrogen",
+                allowArchiveReadAccess: true,
+                allowMCPTools: true,
+                timeoutSeconds: 600,
+                isConnectionVerified: true
+            )
+        )
+        let data = try JSONEncoder().encode(configured)
+        let roundTrip = try JSONDecoder().decode(AIConfig.self, from: data)
+        #expect(roundTrip.executionMode == .localAgent)
+        #expect(roundTrip.localAgent == configured.localAgent)
+
+        let codexConfig = AIConfig(
+            executionMode: .localAgent,
+            localAgent: LocalAgentConfig(
+                provider: .codex,
+                customBinaryPath: "/opt/homebrew/bin/codex",
+                model: "deepseek-flash",
+                allowArchiveReadAccess: true,
+                allowMCPTools: false,
+                timeoutSeconds: 420,
+                isConnectionVerified: true
+            )
+        )
+        let codexData = try JSONEncoder().encode(codexConfig)
+        let codexRoundTrip = try JSONDecoder().decode(AIConfig.self, from: codexData)
+        #expect(codexRoundTrip.executionMode == .localAgent)
+        #expect(codexRoundTrip.localAgent == codexConfig.localAgent)
+
+        let disabledArchive = AIConfig(
+            executionMode: .localAgent,
+            localAgent: LocalAgentConfig(allowArchiveReadAccess: false)
+        )
+        let disabledData = try JSONEncoder().encode(disabledArchive)
+        let disabledRoundTrip = try JSONDecoder().decode(AIConfig.self, from: disabledData)
+        #expect(disabledRoundTrip.localAgent.allowArchiveReadAccess == false)
+    }
 }

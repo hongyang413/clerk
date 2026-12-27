@@ -194,7 +194,136 @@ public struct AIProviderProfile: Codable, Sendable, Equatable {
     }
 }
 
+public enum AIExecutionMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case remoteAPI = "remote_api"
+    case localAgent = "local_agent"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .remoteAPI: return "云端模型 API"
+        case .localAgent: return "本地 Agent"
+        }
+    }
+}
+
+public enum LocalAgentProvider: String, Codable, Sendable, CaseIterable, Identifiable {
+    case antigravity = "antigravity"
+    case codex = "codex"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .antigravity: return "Antigravity (agy)"
+        case .codex: return "Codex (codex)"
+        }
+    }
+
+    public var binaryName: String {
+        switch self {
+        case .antigravity: return "agy"
+        case .codex: return "codex"
+        }
+    }
+
+    public var installCommand: String {
+        switch self {
+        case .antigravity: return "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+        case .codex: return "npm i -g @openai/codex@latest"
+        }
+    }
+
+    public var updateCommand: String {
+        switch self {
+        case .antigravity: return "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+        case .codex: return "npm i -g @openai/codex@latest"
+        }
+    }
+
+    public var loginCommand: String {
+        switch self {
+        case .antigravity: return "agy"
+        case .codex: return "codex login"
+        }
+    }
+
+    public var minimumRecommendedVersion: String? {
+        switch self {
+        case .antigravity: return nil
+        case .codex: return "0.100.0"
+        }
+    }
+
+    public var defaultBinaryExamplePath: String {
+        switch self {
+        case .antigravity: return "例如 /Users/name/.local/bin/agy"
+        case .codex: return "例如 /opt/homebrew/bin/codex"
+        }
+    }
+
+    public var supportsMCPToggle: Bool {
+        switch self {
+        case .antigravity: return true
+        case .codex: return false
+        }
+    }
+}
+
+public struct LocalAgentConfig: Codable, Sendable, Equatable {
+    public var provider: LocalAgentProvider
+    public var customBinaryPath: String
+    public var model: String
+    public var allowArchiveReadAccess: Bool
+    public var allowMCPTools: Bool
+    public var timeoutSeconds: Int
+    public var isConnectionVerified: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case customBinaryPath
+        case model
+        case allowArchiveReadAccess
+        case allowMCPTools
+        case timeoutSeconds
+        case isConnectionVerified
+    }
+
+    public init(
+        provider: LocalAgentProvider = .antigravity,
+        customBinaryPath: String = "",
+        model: String = "",
+        allowArchiveReadAccess: Bool = true,
+        allowMCPTools: Bool = false,
+        timeoutSeconds: Int = 300,
+        isConnectionVerified: Bool = false
+    ) {
+        self.provider = provider
+        self.customBinaryPath = customBinaryPath
+        self.model = model
+        self.allowArchiveReadAccess = allowArchiveReadAccess
+        self.allowMCPTools = allowMCPTools
+        self.timeoutSeconds = timeoutSeconds
+        self.isConnectionVerified = isConnectionVerified
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = LocalAgentConfig()
+        self.provider = try container.decodeIfPresent(LocalAgentProvider.self, forKey: .provider) ?? defaults.provider
+        self.customBinaryPath = try container.decodeIfPresent(String.self, forKey: .customBinaryPath) ?? defaults.customBinaryPath
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        self.allowArchiveReadAccess = try container.decodeIfPresent(Bool.self, forKey: .allowArchiveReadAccess) ?? defaults.allowArchiveReadAccess
+        self.allowMCPTools = try container.decodeIfPresent(Bool.self, forKey: .allowMCPTools) ?? defaults.allowMCPTools
+        self.timeoutSeconds = try container.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds
+        self.isConnectionVerified = try container.decodeIfPresent(Bool.self, forKey: .isConnectionVerified) ?? defaults.isConnectionVerified
+    }
+}
+
 public struct AIConfig: Codable, Sendable, Equatable {
+    public var executionMode: AIExecutionMode
+    public var localAgent: LocalAgentConfig
     public var provider: AIProviderPreset
     public var baseURL: String
     public var model: String
@@ -205,6 +334,8 @@ public struct AIConfig: Codable, Sendable, Equatable {
     public var providerProfiles: [String: AIProviderProfile]
 
     enum CodingKeys: String, CodingKey {
+        case executionMode
+        case localAgent
         case provider
         case baseURL
         case model
@@ -216,6 +347,8 @@ public struct AIConfig: Codable, Sendable, Equatable {
     }
 
     public init(
+        executionMode: AIExecutionMode = .remoteAPI,
+        localAgent: LocalAgentConfig = LocalAgentConfig(),
         provider: AIProviderPreset = .openAI,
         baseURL: String? = nil,
         model: String = "",
@@ -225,6 +358,8 @@ public struct AIConfig: Codable, Sendable, Equatable {
         domainGlossary: [String] = [],
         providerProfiles: [String: AIProviderProfile] = [:]
     ) {
+        self.executionMode = executionMode
+        self.localAgent = localAgent
         self.provider = provider
         self.baseURL = baseURL ?? provider.fixedBaseURL ?? ""
         self.model = model
@@ -238,6 +373,8 @@ public struct AIConfig: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = AIConfig()
+        self.executionMode = try container.decodeIfPresent(AIExecutionMode.self, forKey: .executionMode) ?? defaults.executionMode
+        self.localAgent = try container.decodeIfPresent(LocalAgentConfig.self, forKey: .localAgent) ?? defaults.localAgent
         let decodedBaseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? defaults.baseURL
         self.baseURL = decodedBaseURL
         if container.contains(.provider) {

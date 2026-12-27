@@ -78,6 +78,11 @@ public final class LocalMarkdownArchive: ArchiveTarget, Sendable {
         return nil
     }
 
+    public static func encodeMarkdownRelativePath(_ filename: String) -> String {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "()<>\"' "))
+        return filename.addingPercentEncoding(withAllowedCharacters: allowed) ?? filename
+    }
+
     public func validateConfig() async throws {
         let path = baseDirectory.path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else {
@@ -218,7 +223,7 @@ public final class LocalMarkdownArchive: ArchiveTarget, Sendable {
             "",
         ]
         if let dialogueFilename, !dialogueFilename.isEmpty {
-            let encoded = dialogueFilename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dialogueFilename
+            let encoded = Self.encodeMarkdownRelativePath(dialogueFilename)
             lines.append("> 完整精校对话实录：[\(dialogueFilename)](./\(encoded))")
             lines.append("")
         }
@@ -308,7 +313,7 @@ public final class LocalMarkdownArchive: ArchiveTarget, Sendable {
             "",
         ]
         if let dialogueFilename, !dialogueFilename.isEmpty {
-            let encoded = dialogueFilename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dialogueFilename
+            let encoded = Self.encodeMarkdownRelativePath(dialogueFilename)
             lines.append("> 完整精校对话实录：[\(dialogueFilename)](./\(encoded))")
             lines.append("")
         }

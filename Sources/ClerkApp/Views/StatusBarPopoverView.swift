@@ -252,10 +252,10 @@ struct StatusBarPopoverView: View {
 
     private func handleOpenRecording(_ record: RecordingRecord) {
         onClosePopover()
-        if let summaryPath = viewModel.summaryMarkdownPath(for: record) {
-            viewModel.openLocalMarkdown(path: summaryPath)
-        } else if let dialoguePath = viewModel.dialogueMarkdownPath(for: record) {
-            viewModel.openLocalMarkdown(path: dialoguePath)
+        if viewModel.summaryMarkdownPath(for: record) != nil {
+            viewModel.previewRecording(record, preferredTab: .summary)
+        } else if viewModel.dialogueMarkdownPath(for: record) != nil {
+            viewModel.previewRecording(record, preferredTab: .dialogue)
         } else {
             viewModel.selectedSection = .recordings
             onOpenMainWindow()

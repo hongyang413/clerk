@@ -16,7 +16,6 @@ struct RecordingsView: View {
     @State private var isBatchMode: Bool = false
     @State private var selectedRecordIDs: Set<String> = []
     @State private var pendingDeleteRequest: DeleteConfirmationRequest?
-    @State private var audioPlayer = RecordingAudioPlayer()
     @State private var highlightedRecordingID: String?
     @State private var pendingScrollRecordingID: String?
     @FocusState private var isSearchFocused: Bool
@@ -94,7 +93,7 @@ struct RecordingsView: View {
                 deleteDialogTitle: deleteDialogTitle,
                 displayTitle: { record in displayTitle(for: record, in: filter) },
                 onDeleted: { ids in
-                    audioPlayer.stopIfPlaying(ids: ids)
+                    viewModel.audioPlayer.stopIfPlaying(ids: ids)
                     selectedRecordIDs.subtract(ids)
                     if selectedIDsInCurrentFilter.isEmpty {
                         isBatchMode = false
@@ -129,14 +128,14 @@ struct RecordingsView: View {
                 await viewModel.refreshRecordings()
             }
             .onDisappear {
-                audioPlayer.stop()
+                viewModel.audioPlayer.stopIfOrigin(.rawList)
             }
             .onChange(of: filter) { _, newFilter in
                 selectedRecordIDs.removeAll()
                 if newFilter == .raw {
                     showOnlyFailed = false
                 } else {
-                    audioPlayer.stop()
+                    viewModel.audioPlayer.stopIfOrigin(.rawList)
                 }
             }
             .onChange(of: dailyFailureCount) { _, newCount in
@@ -722,7 +721,7 @@ struct RecordingsView: View {
         let isSelected = isBatchMode && selectedRecordIDs.contains(record.id)
 
         let isHighlighted = highlightedRecordingID == record.id
-        let isThisPlayerActive = filter == .raw && audioPlayer.activeRecordingID == record.id
+        let isThisPlayerActive = filter == .raw && viewModel.audioPlayer.activeRecordingID == record.id
 
         let badge: (label: String, color: Color)
         if filter == .raw {
@@ -861,11 +860,7 @@ struct RecordingsView: View {
     }
 
     private func openDefaultDocument(for record: RecordingRecord) {
-        if let summaryPath = viewModel.summaryMarkdownPath(for: record) {
-            viewModel.openLocalMarkdown(path: summaryPath)
-        } else if let dialoguePath = viewModel.dialogueMarkdownPath(for: record) {
-            viewModel.openLocalMarkdown(path: dialoguePath)
-        }
+        viewModel.previewRecording(record, preferredTab: nil)
     }
 
     private func deliveryPopoverBinding(for recordID: String) -> Binding<Bool> {
@@ -1032,10 +1027,11 @@ struct RecordingsView: View {
 
     private func rawPlayButton(for record: RecordingRecord, isPlaying: Bool) -> some View {
         Button {
-            audioPlayer.togglePlayback(
+            viewModel.audioPlayer.togglePlayback(
                 recordingID: record.id,
                 primaryPath: record.sourcePath,
-                fallbackURL: workspaceAudioFallbackURL(for: record)
+                fallbackURL: viewModel.workspaceAudioFallbackURL(for: record),
+                origin: .rawList
             )
         } label: {
             Label(isPlaying ? "暂停" : "试听", systemImage: isPlaying ? "pause.fill" : "play.fill")
@@ -1047,6 +1043,7 @@ struct RecordingsView: View {
 
     @ViewBuilder
     private func rawInlinePlayerBar() -> some View {
+        let audioPlayer = viewModel.audioPlayer
         if let err = audioPlayer.errorMessage {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -1107,17 +1104,8 @@ struct RecordingsView: View {
         }
     }
 
-    private func workspaceAudioFallbackURL(for record: RecordingRecord) -> URL? {
-        guard let workspace = viewModel.workspaceDirectoryURL(for: record) else { return nil }
-        let exts: Set<String> = ["m4a", "wav", "mp3", "caf", "aac"]
-        guard let files = try? FileManager.default.contentsOfDirectory(at: workspace, includingPropertiesForKeys: nil) else {
-            return nil
-        }
-        return files.first(where: { exts.contains($0.pathExtension.lowercased()) })
-    }
-
     private func jumpToDailyRecord(id: String) {
-        audioPlayer.stop()
+        viewModel.audioPlayer.stopIfOrigin(.rawList)
         searchText = ""
         showOnlyFailed = false
         filter = .daily
@@ -1140,7 +1128,7 @@ struct RecordingsView: View {
         let summaryPath = viewModel.summaryMarkdownPath(for: record)
         let showDeliveryButton = !deliveries.isEmpty || pushDocURL != nil
 
-        let isThisPlaying = audioPlayer.activeRecordingID == record.id && audioPlayer.isPlaying
+        let isThisPlaying = viewModel.audioPlayer.activeRecordingID == record.id && viewModel.audioPlayer.isPlaying
 
         HStack(spacing: 6) {
             if filter == .raw {
@@ -1209,15 +1197,15 @@ struct RecordingsView: View {
                     isRunning: isRunning
                 )
             } else if record.status == .done {
-                if let summaryPath {
+                if summaryPath != nil {
                     Button("查看总结") {
-                        viewModel.openLocalMarkdown(path: summaryPath)
+                        viewModel.previewRecording(record, preferredTab: .summary)
                     }
                     .buttonStyle(.clerkPrimary)
                     .controlSize(.small)
-                } else if let dialoguePath {
+                } else if dialoguePath != nil {
                     Button("查看对话") {
-                        viewModel.openLocalMarkdown(path: dialoguePath)
+                        viewModel.previewRecording(record, preferredTab: .dialogue)
                     }
                     .buttonStyle(.clerkPrimary)
                     .controlSize(.small)
@@ -1339,12 +1327,13 @@ struct RecordingsView: View {
         let deleteTitle = filter == .raw ? "删除并隐藏" : "删除"
 
         if filter == .raw {
-            let isThisPlaying = audioPlayer.activeRecordingID == record.id && audioPlayer.isPlaying
+            let isThisPlaying = viewModel.audioPlayer.activeRecordingID == record.id && viewModel.audioPlayer.isPlaying
             Button(isThisPlaying ? "暂停" : "播放") {
-                audioPlayer.togglePlayback(
+                viewModel.audioPlayer.togglePlayback(
                     recordingID: record.id,
                     primaryPath: record.sourcePath,
-                    fallbackURL: workspaceAudioFallbackURL(for: record)
+                    fallbackURL: viewModel.workspaceAudioFallbackURL(for: record),
+                    origin: .rawList
                 )
             }
             if record.status == .ignoredExisting {
@@ -1384,14 +1373,19 @@ struct RecordingsView: View {
             }
 
             let hasDocItems = (dialoguePath != nil) || (summaryPath != nil) || (pushDocURL != nil)
-            if let dialoguePath {
+            if dialoguePath != nil {
                 Button("查看对话") {
-                    viewModel.openLocalMarkdown(path: dialoguePath)
+                    viewModel.previewRecording(record, preferredTab: .dialogue)
                 }
             }
-            if let summaryPath {
+            if summaryPath != nil {
                 Button("查看总结") {
-                    viewModel.openLocalMarkdown(path: summaryPath)
+                    viewModel.previewRecording(record, preferredTab: .summary)
+                }
+            }
+            if summaryPath != nil || dialoguePath != nil {
+                Button("用外部应用打开") {
+                    viewModel.openDefaultExternalMarkdown(for: record)
                 }
             }
             if let pushDocURL {
@@ -1433,22 +1427,28 @@ struct RecordingsView: View {
             }
         } else if record.status == .done {
             if isContextMenu {
-                if let summaryPath {
+                if summaryPath != nil {
                     Button("查看总结") {
-                        viewModel.openLocalMarkdown(path: summaryPath)
+                        viewModel.previewRecording(record, preferredTab: .summary)
                     }
-                } else if let dialoguePath {
+                } else if dialoguePath != nil {
                     Button("查看对话") {
-                        viewModel.openLocalMarkdown(path: dialoguePath)
+                        viewModel.previewRecording(record, preferredTab: .dialogue)
                     }
                 }
             }
 
             let showDialogueItem = (summaryPath != nil) && (dialoguePath != nil)
-            let hasDocItems = showDialogueItem || (pushDocURL != nil) || (isContextMenu && (summaryPath != nil || dialoguePath != nil))
-            if showDialogueItem, let dialoguePath {
+            let hasAnyLocalDoc = (summaryPath != nil) || (dialoguePath != nil)
+            let hasDocItems = showDialogueItem || hasAnyLocalDoc || (pushDocURL != nil)
+            if showDialogueItem {
                 Button("查看对话") {
-                    viewModel.openLocalMarkdown(path: dialoguePath)
+                    viewModel.previewRecording(record, preferredTab: .dialogue)
+                }
+            }
+            if hasAnyLocalDoc {
+                Button("用外部应用打开") {
+                    viewModel.openDefaultExternalMarkdown(for: record)
                 }
             }
             if let pushDocURL {

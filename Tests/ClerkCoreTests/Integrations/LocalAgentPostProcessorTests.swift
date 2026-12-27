@@ -1,0 +1,517 @@
+import Foundation
+import Testing
+@testable import ClerkCore
+
+private final class MockLocalAgentCommandRunner: LocalAgentCommandRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedRequests: [LocalAgentCommandRequest] = []
+    private let handler: @Sendable (LocalAgentCommandRequest) throws -> LocalAgentCommandResult
+
+    init(handler: @escaping @Sendable (LocalAgentCommandRequest) throws -> LocalAgentCommandResult) {
+        self.handler = handler
+    }
+
+    var requests: [LocalAgentCommandRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedRequests
+    }
+
+    func run(_ request: LocalAgentCommandRequest) async throws -> LocalAgentCommandResult {
+        lock.withLock {
+            recordedRequests.append(request)
+        }
+        return try handler(request)
+    }
+}
+
+@Suite("Integrations: LocalAgentPostProcessor")
+struct LocalAgentPostProcessorTests {
+    @Test("buildAntigravityArguments enforces sandbox, toggles MCP/archive flags, and forwards model")
+    func antigravityArgumentConstruction() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-arg-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let defaultConfig = LocalAgentConfig()
+        let defaultArgs = LocalAgentPostProcessor.buildAntigravityArguments(
+            prompt: "test prompt",
+            schemaFilePath: "/tmp/schema.json",
+            config: defaultConfig,
+            archiveDirectoryURL: tempDir,
+            timeoutSeconds: 300
+        )
+        #expect(defaultArgs.contains("-p"))
+        #expect(defaultArgs.contains("--output-format"))
+        #expect(defaultArgs.contains("json"))
+        #expect(defaultArgs.contains("--json-schema"))
+        #expect(defaultArgs.contains("/tmp/schema.json"))
+        #expect(defaultArgs.contains("--sandbox"))
+        #expect(defaultArgs.contains("--print-timeout"))
+        #expect(defaultArgs.contains("300s"))
+        #expect(defaultArgs.contains("--disable-slash-commands"))
+        #expect(defaultArgs.contains("--add-dir"))
+        #expect(defaultArgs.contains(tempDir.path))
+        #expect(!defaultArgs.contains("--model"))
+
+        let restrictedConfig = LocalAgentConfig(allowArchiveReadAccess: false)
+        let restrictedArgs = LocalAgentPostProcessor.buildAntigravityArguments(
+            prompt: "test prompt",
+            schemaFilePath: "/tmp/schema.json",
+            config: restrictedConfig,
+            archiveDirectoryURL: tempDir,
+            timeoutSeconds: 300
+        )
+        #expect(!restrictedArgs.contains("--add-dir"))
+
+        let extendedConfig = LocalAgentConfig(
+            model: "gemini-4-hydrogen",
+            allowArchiveReadAccess: true,
+            allowMCPTools: true,
+            timeoutSeconds: 600
+        )
+        let extendedArgs = LocalAgentPostProcessor.buildAntigravityArguments(
+            prompt: "test prompt",
+            schemaFilePath: "/tmp/schema.json",
+            config: extendedConfig,
+            archiveDirectoryURL: tempDir,
+            timeoutSeconds: 600
+        )
+        #expect(!extendedArgs.contains("--disable-slash-commands"))
+        #expect(extendedArgs.contains("--add-dir"))
+        #expect(extendedArgs.contains(tempDir.path))
+        #expect(extendedArgs.contains("--model"))
+        #expect(extendedArgs.contains("gemini-4-hydrogen"))
+        #expect(extendedArgs.contains("600s"))
+    }
+
+    @Test("decodeEnvelopePayload prefers structured_output and falls back to response")
+    func envelopeDecoding() throws {
+        struct Sample: Decodable, Equatable { let status: String }
+
+        let structuredJSON = """
+        {
+          "status": "SUCCESS",
+          "response": "{\\"status\\":\\"from_response\\"}",
+          "structured_output": {"status": "from_structured"}
+        }
+        """
+        let fromStructured = try LocalAgentPostProcessor.decodeEnvelopePayload(
+            from: Data(structuredJSON.utf8),
+            as: Sample.self
+        )
+        #expect(fromStructured == Sample(status: "from_structured"))
+
+        let fallbackJSON = """
+        {
+          "status": "SUCCESS",
+          "response": "```json\\n{\\"status\\":\\"from_response\\"}\\n```"
+        }
+        """
+        let fromFallback = try LocalAgentPostProcessor.decodeEnvelopePayload(
+            from: Data(fallbackJSON.utf8),
+            as: Sample.self
+        )
+        #expect(fromFallback == Sample(status: "from_response"))
+    }
+
+    @Test("process reconstructs cleaned transcript with glossary protection and speaker unification")
+    func processReconstructsArtifactDeterministically() async throws {
+        let agentResponse = """
+        {
+          "status": "SUCCESS",
+          "structured_output": {
+            "globalReplacements": [
+              {"from": "克勒克", "to": "Clerk", "reason": "product name"},
+              {"from": "Qwen", "to": "WRONG", "reason": "should be rejected as protected"}
+            ],
+            "speakerMappings": [
+              {"speakerId": "S0", "canonicalGroup": "G1", "inferredName": "张总", "roleDescription": "主持人"},
+              {"speakerId": "S1", "canonicalGroup": "G2", "inferredName": "小李", "roleDescription": "前端"},
+              {"speakerId": "S2", "canonicalGroup": "G1", "inferredName": "张总", "roleDescription": "同一人"}
+            ],
+            "mergeNotes": "S0 与 S2 声纹合并为张总。",
+            "title": "Clerk v1.0.3 评审",
+            "category": "meeting",
+            "summary": "1. 对齐了本地 Agent 接入方案。\\n2. 确认先上线 Antigravity。",
+            "keyTopics": ["本地 Agent", "全局 Tips"],
+            "decisions": ["仅上线已实测通过的 agy"],
+            "actionItems": [
+              {"description": "完成全局 Tips 组件", "owner": "小李", "due": "本周五"},
+              {"description": "观察额度消耗", "owner": "", "due": ""}
+            ],
+            "discussionMarkdown": "### 1. 方案评审 [00:00 - 00:30]\\n- 确认先支持 agy。"
+          }
+        }
+        """
+
+        let runner = MockLocalAgentCommandRunner { _ in
+            LocalAgentCommandResult(
+                exitCode: 0,
+                stdout: Data(agentResponse.utf8),
+                stderr: Data(),
+                durationMs: 1200
+            )
+        }
+
+        let processor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(),
+            domainGlossary: ["Qwen"],
+            commandRunner: runner,
+            resolvedExecutableOverride: "/mock/bin/agy"
+        )
+
+        let transcript = AlignedTranscript(
+            audio: "test.wav",
+            duration: 30,
+            language: "zh",
+            segments: [
+                SpeakerSegment(start: 0, end: 5, speaker: "SPEAKER_00", text: "今天评审克勒克和 Qwen 方案。"),
+                SpeakerSegment(start: 6, end: 12, speaker: "SPEAKER_02", text: "补充一句，我们要保持克制。"),
+                SpeakerSegment(start: 14, end: 20, speaker: "SPEAKER_01", text: "明白，本周五前交付。"),
+            ]
+        )
+        let context = RecordingContext(
+            recordingID: "rec-local-agent-1",
+            sourceTitle: "评审录音",
+            recordedAt: Date(timeIntervalSince1970: 1_735_000_000),
+            duration: 30,
+            sourceID: "src-1"
+        )
+
+        let artifact = try await processor.process(transcript: transcript, context: context)
+        #expect(artifact.hasAISummary == true)
+        #expect(artifact.title == "Clerk v1.0.3 评审")
+        #expect(artifact.category == .meeting)
+        #expect(artifact.actionItems.count == 2)
+        #expect(artifact.actionItems[0].owner == "小李")
+        #expect(artifact.actionItems[0].due == "本周五")
+        #expect(artifact.actionItems[1].owner == nil)
+        #expect(artifact.actionItems[1].due == nil)
+
+        // S0 and S2 merged into G1 ("张总（S0/S2）"), gap <= 30s coalesced into 1 turn
+        #expect(artifact.cleanedTranscript.count == 2)
+        #expect(artifact.cleanedTranscript[0].speaker == "张总（S0/S2）")
+        #expect(artifact.cleanedTranscript[0].start == 0)
+        #expect(artifact.cleanedTranscript[0].end == 12)
+        #expect(artifact.cleanedTranscript[0].text.contains("Clerk"))
+        #expect(artifact.cleanedTranscript[0].text.contains("Qwen"))
+        #expect(!artifact.cleanedTranscript[0].text.contains("WRONG"))
+        #expect(artifact.cleanedTranscript[1].speaker == "小李（S1）")
+        #expect(artifact.correctionNotes?.contains("S0 与 S2") == true)
+    }
+
+    @Test("classifyFailure maps auth, quota, and generic errors cleanly")
+    func failureClassification() {
+        let authErr = LocalAgentPostProcessor.classifyFailure(
+            provider: .antigravity,
+            exitCode: 1,
+            stdout: "",
+            stderr: "Error: 401 Unauthorized, please sign in"
+        )
+        if case .notAuthenticated(let provider, _) = authErr {
+            #expect(provider == .antigravity)
+        } else {
+            Issue.record("Expected notAuthenticated, got \(authErr)")
+        }
+
+        let quotaErr = LocalAgentPostProcessor.classifyFailure(
+            provider: .antigravity,
+            exitCode: 1,
+            stdout: "",
+            stderr: "RESOURCE_EXHAUSTED: quota limit exceeded"
+        )
+        if case .quotaExceeded(let provider, _) = quotaErr {
+            #expect(provider == .antigravity)
+        } else {
+            Issue.record("Expected quotaExceeded, got \(quotaErr)")
+        }
+
+        let genericErr = LocalAgentPostProcessor.classifyFailure(
+            provider: .antigravity,
+            exitCode: 2,
+            stdout: "",
+            stderr: "unexpected crash"
+        )
+        if case .processFailed(let code, let stderr) = genericErr {
+            #expect(code == 2)
+            #expect(stderr.contains("unexpected crash"))
+        } else {
+            Issue.record("Expected processFailed, got \(genericErr)")
+        }
+    }
+
+    @Test("testConnection succeeds and fails via mock command runner")
+    func testConnectionPaths() async throws {
+        let successRunner = MockLocalAgentCommandRunner { req in
+            if req.arguments == ["--version"] {
+                return LocalAgentCommandResult(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data(), durationMs: 50)
+            }
+            let body = #"{"status":"SUCCESS","structured_output":{"status":"ok"}}"#
+            return LocalAgentCommandResult(exitCode: 0, stdout: Data(body.utf8), stderr: Data(), durationMs: 420)
+        }
+        let okProcessor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(),
+            commandRunner: successRunner,
+            resolvedExecutableOverride: "/mock/bin/agy"
+        )
+        let outcome = try await okProcessor.testConnection()
+        #expect(outcome.durationMs == 420)
+
+        let failRunner = MockLocalAgentCommandRunner { req in
+            if req.arguments == ["--version"] {
+                return LocalAgentCommandResult(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data(), durationMs: 50)
+            }
+            return LocalAgentCommandResult(exitCode: 1, stdout: Data(), stderr: Data("not logged in".utf8), durationMs: 120)
+        }
+        let failProcessor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(),
+            commandRunner: failRunner,
+            resolvedExecutableOverride: "/mock/bin/agy"
+        )
+        await #expect(throws: LocalAgentError.self) {
+            _ = try await failProcessor.testConnection()
+        }
+
+        let missingProcessor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(customBinaryPath: "/nonexistent/path/to/agy"),
+            commandRunner: successRunner
+        )
+        await #expect(throws: LocalAgentError.self) {
+            _ = try await missingProcessor.testConnection()
+        }
+    }
+
+    @Test("buildCodexArguments enforces read-only sandbox and excludes writable add-dir or trust flags")
+    func codexArgumentConstruction() {
+        let defaultArgs = LocalAgentPostProcessor.buildCodexArguments(
+            prompt: "summarize",
+            schemaFilePath: "/tmp/schema.json",
+            outputFilePath: "/tmp/out.json",
+            workingDirectoryPath: "/tmp/work",
+            config: LocalAgentConfig(provider: .codex)
+        )
+        #expect(defaultArgs.first == "exec")
+        #expect(defaultArgs.contains("--ephemeral"))
+        #expect(defaultArgs.contains("--skip-git-repo-check"))
+        #expect(defaultArgs.contains("-s"))
+        #expect(defaultArgs.contains("read-only"))
+        #expect(defaultArgs.contains("-C"))
+        #expect(defaultArgs.contains("/tmp/work"))
+        #expect(defaultArgs.contains("--color"))
+        #expect(defaultArgs.contains("never"))
+        #expect(defaultArgs.contains("--output-schema"))
+        #expect(defaultArgs.contains("/tmp/schema.json"))
+        #expect(defaultArgs.contains("-o"))
+        #expect(defaultArgs.contains("/tmp/out.json"))
+        #expect(defaultArgs.contains("--web-search"))
+        #expect(defaultArgs.contains("disabled"))
+        #expect(defaultArgs.contains("--no-subagents"))
+        #expect(!defaultArgs.contains("--add-dir"))
+        #expect(!defaultArgs.contains("--trust"))
+        #expect(!defaultArgs.contains("-m"))
+        #expect(defaultArgs.last == "summarize")
+
+        let customModelArgs = LocalAgentPostProcessor.buildCodexArguments(
+            prompt: "summarize",
+            schemaFilePath: "/tmp/schema.json",
+            outputFilePath: "/tmp/out.json",
+            workingDirectoryPath: "/tmp/work",
+            config: LocalAgentConfig(provider: .codex, model: "deepseek-flash")
+        )
+        #expect(customModelArgs.contains("-m"))
+        #expect(customModelArgs.contains("deepseek-flash"))
+        #expect(!customModelArgs.contains("--add-dir"))
+    }
+
+    @Test("Codex process reads output file, creates read-only archive snapshot, and reconstructs artifact")
+    func codexProcessAndArchiveSnapshot() async throws {
+        let archiveDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-codex-archive-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: archiveDir) }
+        try "# 上周例会\n老张和小李讨论了 Clerk 本地 Agent 方案。".write(
+            to: archiveDir.appendingPathComponent("last_week.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let codexJSON = """
+        {
+          "globalReplacements": [{"from": "克勒克", "to": "Clerk", "reason": "product"}],
+          "speakerMappings": [
+            {"speakerId": "S0", "canonicalGroup": "G1", "inferredName": "老张", "roleDescription": "PM"},
+            {"speakerId": "S1", "canonicalGroup": "G2", "inferredName": "小李", "roleDescription": "研发"}
+          ],
+          "mergeNotes": "无合并",
+          "title": "Codex 接入评审",
+          "category": "meeting",
+          "summary": "1. 验证 Codex 0.180.0 可用。",
+          "keyTopics": ["Codex"],
+          "decisions": ["接入 Codex 与一键安装/更新"],
+          "actionItems": [{"description": "打包 1.0.3", "owner": "小李", "due": "今天"}],
+          "discussionMarkdown": "### 1. Codex 实测 [00:00 - 00:20]\\n- 正常返回 JSON。"
+        }
+        """
+
+        let runner = MockLocalAgentCommandRunner { req in
+            let workdir = req.workingDirectoryURL
+            let snapshotURL = workdir.appendingPathComponent("archive_context.md")
+            #expect(FileManager.default.fileExists(atPath: snapshotURL.path))
+            #expect(!req.arguments.contains("--add-dir"))
+            #expect(req.arguments.last?.contains("archive_context.md") == true)
+
+            if let outIdx = req.arguments.firstIndex(of: "-o"), outIdx + 1 < req.arguments.count {
+                let outURL = URL(fileURLWithPath: req.arguments[outIdx + 1])
+                try codexJSON.write(to: outURL, atomically: true, encoding: .utf8)
+            }
+            return LocalAgentCommandResult(exitCode: 0, stdout: Data("done".utf8), stderr: Data(), durationMs: 850)
+        }
+
+        let processor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(provider: .codex, allowArchiveReadAccess: true),
+            archiveDirectoryURL: archiveDir,
+            commandRunner: runner,
+            resolvedExecutableOverride: "/mock/bin/codex"
+        )
+        let transcript = AlignedTranscript(
+            audio: "test.wav",
+            duration: 20,
+            language: "zh",
+            segments: [
+                SpeakerSegment(start: 0, end: 10, speaker: "SPEAKER_00", text: "今天验克勒克的 Codex。"),
+                SpeakerSegment(start: 11, end: 20, speaker: "SPEAKER_01", text: "已经通过，准备打包。"),
+            ]
+        )
+        let context = RecordingContext(
+            recordingID: "rec-codex-1",
+            sourceTitle: "Codex 测试",
+            recordedAt: Date(timeIntervalSince1970: 1_735_000_000),
+            duration: 20,
+            sourceID: "src-codex"
+        )
+
+        let artifact = try await processor.process(transcript: transcript, context: context)
+        #expect(artifact.hasAISummary == true)
+        #expect(artifact.title == "Codex 接入评审")
+        #expect(artifact.cleanedTranscript.count == 2)
+        #expect(artifact.cleanedTranscript[0].speaker == "老张（S0）")
+        #expect(artifact.cleanedTranscript[0].text.contains("Clerk"))
+        #expect(artifact.cleanedTranscript[1].speaker == "小李（S1）")
+    }
+
+    @Test("Codex testConnection succeeds via output file and maps 401 to notAuthenticated")
+    func codexTestConnectionPaths() async throws {
+        let okRunner = MockLocalAgentCommandRunner { req in
+            if req.arguments == ["--version"] {
+                let stdout = "WARNING: proceeding, even though we could not create PATH aliases\ncodex-cli 0.180.0\n"
+                return LocalAgentCommandResult(exitCode: 0, stdout: Data(stdout.utf8), stderr: Data(), durationMs: 30)
+            }
+            if let outIdx = req.arguments.firstIndex(of: "-o"), outIdx + 1 < req.arguments.count {
+                let outURL = URL(fileURLWithPath: req.arguments[outIdx + 1])
+                try #"{"status":"ok"}"#.write(to: outURL, atomically: true, encoding: .utf8)
+            }
+            return LocalAgentCommandResult(exitCode: 0, stdout: Data(), stderr: Data(), durationMs: 510)
+        }
+        let okProcessor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(provider: .codex),
+            commandRunner: okRunner,
+            resolvedExecutableOverride: "/mock/bin/codex"
+        )
+        let outcome = try await okProcessor.testConnection()
+        #expect(outcome.durationMs == 510)
+        #expect(outcome.version == "codex-cli 0.180.0")
+
+        let unauthorizedRunner = MockLocalAgentCommandRunner { req in
+            if req.arguments == ["--version"] {
+                return LocalAgentCommandResult(exitCode: 0, stdout: Data("codex-cli 0.46.0\n".utf8), stderr: Data(), durationMs: 30)
+            }
+            return LocalAgentCommandResult(
+                exitCode: 1,
+                stdout: Data(),
+                stderr: Data("ERROR: exceeded retry limit, last status: 401 Unauthorized".utf8),
+                durationMs: 900
+            )
+        }
+        let failProcessor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(provider: .codex),
+            commandRunner: unauthorizedRunner,
+            resolvedExecutableOverride: "/mock/bin/codex"
+        )
+        do {
+            _ = try await failProcessor.testConnection()
+            Issue.record("Expected notAuthenticated error")
+        } catch let error as LocalAgentError {
+            if case let .notAuthenticated(provider, _) = error {
+                #expect(provider == .codex)
+            } else {
+                Issue.record("Expected notAuthenticated(.codex), got \(error)")
+            }
+        }
+    }
+
+    @Test("extractVersion ignores warning lines and isVersion compares semver correctly")
+    func versionParsingAndComparison() {
+        let codexNew = LocalAgentBinaryResolver.extractVersion(
+            from: "WARNING: proceeding, even though we could not create PATH aliases: File exists (os error 17)\ncodex-cli 0.180.0\n",
+            stderr: "",
+            provider: .codex
+        )
+        #expect(codexNew.display == "codex-cli 0.180.0")
+        #expect(codexNew.semver == "0.180.0")
+        #expect(LocalAgentBinaryResolver.isVersion("0.180.0", lessThan: "0.100.0") == false)
+
+        let codexOld = LocalAgentBinaryResolver.extractVersion(
+            from: "codex-cli 0.46.0\n",
+            stderr: "",
+            provider: .codex
+        )
+        #expect(codexOld.display == "codex-cli 0.46.0")
+        #expect(codexOld.semver == "0.46.0")
+        #expect(LocalAgentBinaryResolver.isVersion("0.46.0", lessThan: "0.100.0") == true)
+
+        let agyVer = LocalAgentBinaryResolver.extractVersion(
+            from: "1.6.4\n",
+            stderr: "",
+            provider: .antigravity
+        )
+        #expect(agyVer.display == "1.6.4")
+        #expect(agyVer.semver == "1.6.4")
+        #expect(LocalAgentBinaryResolver.isVersion("not-a-version", lessThan: "0.100.0") == false)
+    }
+
+    @Test("LocalAgentTerminalScript builds transparent self-cleaning scripts with 0700 permissions")
+    func terminalScriptGenerationAndPermissions() throws {
+        let agyInstall = LocalAgentTerminalScript.scriptContent(for: .antigravity, action: .install)
+        #expect(agyInstall.hasPrefix("#!/bin/zsh"))
+        #expect(agyInstall.contains(LocalAgentProvider.antigravity.installCommand))
+        #expect(agyInstall.contains(LocalAgentProvider.antigravity.loginCommand))
+        #expect(agyInstall.contains(#"rm -f -- "$0""#))
+        #expect(agyInstall.contains(#"exec "${SHELL:-/bin/zsh}" -l"#))
+
+        let codexUpdate = LocalAgentTerminalScript.scriptContent(for: .codex, action: .update)
+        #expect(codexUpdate.hasPrefix("#!/bin/zsh"))
+        #expect(codexUpdate.contains(LocalAgentProvider.codex.updateCommand))
+        #expect(codexUpdate.contains(LocalAgentProvider.codex.loginCommand))
+        #expect(codexUpdate.contains(#"rm -f -- "$0""#))
+        #expect(codexUpdate.contains(#"exec "${SHELL:-/bin/zsh}" -l"#))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-script-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let scriptURL = try LocalAgentTerminalScript.writeTemporaryScript(
+            for: .codex,
+            action: .update,
+            directory: tempDir
+        )
+        #expect(scriptURL.pathExtension == "command")
+        let attrs = try FileManager.default.attributesOfItem(atPath: scriptURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o700)
+        let written = try String(contentsOf: scriptURL, encoding: .utf8)
+        #expect(written == codexUpdate)
+    }
+}

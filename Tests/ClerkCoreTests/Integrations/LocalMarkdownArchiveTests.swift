@@ -198,4 +198,21 @@ struct IntegrationsLocalMarkdownArchiveTests {
         #expect(FileManager.default.fileExists(atPath: expectedDialogueURL.path))
         #expect(!FileManager.default.fileExists(atPath: staleSummaryURL.path))
     }
+
+    @Test func encodesParenthesesAndSpacesInDialogueRelativeLink() {
+        let archive = LocalMarkdownArchive(baseDirectory: FileManager.default.temporaryDirectory, timeZone: TimeZone(secondsFromGMT: 0)!)
+        let artifact = MeetingArtifact(
+            recordingID: "rec-paren-1",
+            title: "录音 3",
+            category: .personalNote,
+            recordedAt: Date(timeIntervalSince1970: 1_765_880_000),
+            duration: 12,
+            summary: "测试括号编码",
+            cleanedTranscript: [],
+            rawTranscript: []
+        )
+        let md = archive.renderMarkdown(artifact: artifact, dialogueFilename: "录音 3(2026-12-23)_对话实录.md")
+        #expect(md.contains("[录音 3(2026-12-23)_对话实录.md](./%E5%BD%95%E9%9F%B3%203%282026-12-23%29_%E5%AF%B9%E8%AF%9D%E5%AE%9E%E5%BD%95.md)"))
+        #expect(!md.contains("(./%E5%BD%95%E9%9F%B3%203(2026-12-23)"))
+    }
 }

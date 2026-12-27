@@ -9,7 +9,12 @@ struct ClerkApp: App {
             EmptyView()
         }
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button("关闭窗口") {
+                    NSApp.keyWindow?.performClose(nil)
+                }
+                .keyboardShortcut("w", modifiers: .command)
+            }
             CommandGroup(replacing: .saveItem) {
                 Button("保存设置") {
                     appDelegate.saveCurrentSettings()
