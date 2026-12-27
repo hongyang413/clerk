@@ -4,7 +4,7 @@
 
 # Clerk (书记员)
 
-**Just hit record; your Mac handles the rest — assembling the Apple ecosystem and open-source AI building blocks into one ready-to-drive macOS app.**
+**iPhone / Apple Watch + Mac = Your Local AI Voice Recorder**
 
 [简体中文](README.md) | English
 

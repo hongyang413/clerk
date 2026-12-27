@@ -4,7 +4,7 @@
 
 # 书记员 · Clerk
 
-**只管录音，剩下的交给 Mac —— 把苹果生态与开源 AI 零件组装成一辆开箱即用的车。**
+**iPhone / Apple Watch + Mac = 你的 AI 录音助手**
 
 简体中文 | [English](README_EN.md)
 
