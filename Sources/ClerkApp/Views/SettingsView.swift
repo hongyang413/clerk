@@ -137,7 +137,7 @@ struct GeneralSettingsView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 52, height: 52)
                     VStack(alignment: .leading, spacing: 3) {
-                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.4"
+                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5"
                         Text("Clerk")
                             .font(.headline)
                         Text("v\(appVersion) · Pure Swift · Native macOS 14+")
