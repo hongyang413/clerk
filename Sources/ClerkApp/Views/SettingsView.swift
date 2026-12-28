@@ -955,8 +955,6 @@ struct PushSettingsView: View {
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
-        case webhookURL
-        case webhookSecret
         case appID
         case appSecret
         case receiveID
@@ -1073,76 +1071,14 @@ struct PushSettingsView: View {
             Toggle(isOn: providerEnabledBinding(for: .feishu)) {
                 ClerkLabelWithTip(
                     title: "启用飞书推送",
-                    summary: "录音完成 AI 总结后自动推送到飞书。",
+                    summary: "录音完成 AI 总结后自动归档飞书云文档并推送文档链接。",
                     detail: "多个推送工具互斥，同时仅可启用一个；开启当前工具会自动关闭其他推送工具。"
                 )
             }
-
-            Picker("模式", selection: $viewModel.config.feishu.mode) {
-                Text("群机器人 Webhook（10 秒免建应用，仅推卡片）")
-                    .tag(FeishuIntegrationMode.webhook)
-                Text("自建应用（自动归档飞书云文档 + 推送卡片）")
-                    .tag(FeishuIntegrationMode.selfBuiltApp)
-            }
-            .onChange(of: viewModel.config.feishu.mode) { _, _ in
-                viewModel.feishuTestResult = nil
-                viewModel.autoSaveNow()
-            }
         }
 
-        if viewModel.config.feishu.mode == .webhook {
-            webhookSections
-                .disabled(!viewModel.config.isPushProviderEnabled(.feishu))
-        } else {
-            selfBuiltAppSections
-                .disabled(!viewModel.config.isPushProviderEnabled(.feishu))
-        }
-    }
-
-    @ViewBuilder
-    private var webhookSections: some View {
-        Section("群机器人 Webhook 配置") {
-            TextField(
-                "Webhook 地址",
-                text: $viewModel.config.feishu.webhookURL,
-                prompt: Text("https://open.feishu.cn/open-apis/bot/v2/hook/...")
-            )
-            .focused($focusedField, equals: .webhookURL)
-            .onSubmit {
-                viewModel.autoSaveNow()
-            }
-
-            SecureField(
-                "签名密钥（可选，仅在飞书开启签名校验时填写）",
-                text: $viewModel.feishuWebhookSecret
-            )
-            .focused($focusedField, equals: .webhookSecret)
-            .onSubmit {
-                viewModel.autoSaveNow()
-            }
-
-            HStack {
-                Button("发送测试卡片") {
-                    Task {
-                        await viewModel.sendTestFeishuCard()
-                    }
-                }
-                .buttonStyle(.clerkSecondary)
-                .disabled(viewModel.isTestingFeishu)
-
-                if viewModel.isTestingFeishu {
-                    ProgressView().controlSize(.small)
-                } else if let result = viewModel.feishuTestResult {
-                    Text(result)
-                        .font(.caption)
-                        .foregroundStyle(result.contains("成功") ? .green : .red)
-                }
-            }
-
-            Text("在飞书群 → 右上角设置 → 群机器人 → 添加自定义机器人，复制 Webhook 地址粘贴即可，无需创建开放平台应用。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
+        selfBuiltAppSections
+            .disabled(!viewModel.config.isPushProviderEnabled(.feishu))
     }
 
     @ViewBuilder
@@ -1318,9 +1254,9 @@ struct PushSettingsView: View {
 
         Section("4. 发送测试") {
             HStack {
-                Button("发送测试卡片") {
+                Button("发送测试消息") {
                     Task {
-                        await viewModel.sendTestFeishuCard()
+                        await viewModel.sendTestFeishuMessage()
                     }
                 }
                 .buttonStyle(.clerkSecondary)

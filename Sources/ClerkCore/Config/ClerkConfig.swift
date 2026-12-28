@@ -56,11 +56,6 @@ public enum FeishuReceiveIDType: String, Codable, Sendable, CaseIterable {
     case chatID = "chat_id"
 }
 
-public enum FeishuIntegrationMode: String, Codable, Sendable, CaseIterable {
-    case selfBuiltApp = "self_built_app"
-    case webhook = "webhook"
-}
-
 public enum PushProvider: String, Codable, Sendable, CaseIterable, Identifiable {
     case feishu = "feishu"
 
@@ -496,21 +491,17 @@ public struct AIConfig: Codable, Sendable, Equatable {
 
 public struct FeishuConfig: Codable, Sendable, Equatable {
     public var enabled: Bool
-    public var mode: FeishuIntegrationMode
     public var appID: String
     public var rootFolderToken: String
     public var receiveID: String
     public var receiveIDType: FeishuReceiveIDType
-    public var webhookURL: String
 
     enum CodingKeys: String, CodingKey {
         case enabled
-        case mode
         case appID
         case rootFolderToken
         case receiveID
         case receiveIDType
-        case webhookURL
     }
 
     public init(
@@ -518,29 +509,23 @@ public struct FeishuConfig: Codable, Sendable, Equatable {
         appID: String = "",
         rootFolderToken: String = "",
         receiveID: String = "",
-        receiveIDType: FeishuReceiveIDType = .openID,
-        mode: FeishuIntegrationMode = .selfBuiltApp,
-        webhookURL: String = ""
+        receiveIDType: FeishuReceiveIDType = .openID
     ) {
         self.enabled = enabled
-        self.mode = mode
         self.appID = appID
         self.rootFolderToken = rootFolderToken
         self.receiveID = receiveID
         self.receiveIDType = receiveIDType
-        self.webhookURL = webhookURL
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = FeishuConfig()
         self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? defaults.enabled
-        self.mode = try container.decodeIfPresent(FeishuIntegrationMode.self, forKey: .mode) ?? defaults.mode
         self.appID = try container.decodeIfPresent(String.self, forKey: .appID) ?? defaults.appID
         self.rootFolderToken = try container.decodeIfPresent(String.self, forKey: .rootFolderToken) ?? defaults.rootFolderToken
         self.receiveID = try container.decodeIfPresent(String.self, forKey: .receiveID) ?? defaults.receiveID
         self.receiveIDType = try container.decodeIfPresent(FeishuReceiveIDType.self, forKey: .receiveIDType) ?? defaults.receiveIDType
-        self.webhookURL = try container.decodeIfPresent(String.self, forKey: .webhookURL) ?? defaults.webhookURL
     }
 }
 

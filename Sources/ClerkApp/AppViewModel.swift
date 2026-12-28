@@ -273,14 +273,12 @@ public final class AppViewModel {
     public var aiAPIKey: String = ""
     private var aiAPIKeysByProvider: [AIProviderPreset: String] = [:]
     public var feishuAppSecret: String = ""
-    public var feishuWebhookSecret: String = ""
 
     private struct SettingsSnapshot: Equatable {
         var config: ClerkConfig
         var aiAPIKey: String
         var aiAPIKeysByProvider: [AIProviderPreset: String]
         var feishuAppSecret: String
-        var feishuWebhookSecret: String
     }
 
     public let audioPlayer = RecordingAudioPlayer()
@@ -305,8 +303,7 @@ public final class AppViewModel {
             config: config,
             aiAPIKey: aiAPIKey,
             aiAPIKeysByProvider: effectiveAIAPIKeysByProvider,
-            feishuAppSecret: feishuAppSecret,
-            feishuWebhookSecret: feishuWebhookSecret
+            feishuAppSecret: feishuAppSecret
         )
     }
 
@@ -360,10 +357,8 @@ public final class AppViewModel {
 
     public var isFeishuConfiguredForPush: Bool {
         guard config.feishu.enabled else { return false }
-        let hasAppCreds = !config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        return !config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             !feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasWebhook = !config.feishu.webhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasAppCreds || hasWebhook
     }
 
     public var modelStatus: WorkerModelStatus = WorkerModelStatus(ready: false, models: [:])
@@ -715,7 +710,6 @@ public final class AppViewModel {
         aiAPIKeysByProvider = loadedAIKeys
         aiAPIKey = aiAPIKeysByProvider[config.ai.provider] ?? ""
         feishuAppSecret = (try? await secretStore.get(SecretKeys.feishuAppSecret)) ?? ""
-        feishuWebhookSecret = (try? await secretStore.get(SecretKeys.feishuWebhookSecret)) ?? ""
 
         var rebuiltVerifiedSignatures: [AIProviderPreset: String] = [:]
         for preset in AIProviderPreset.allCases {
@@ -1504,12 +1498,6 @@ public final class AppViewModel {
                 try await secretStore.set(feishuAppSecret, for: SecretKeys.feishuAppSecret)
             }
 
-            if feishuWebhookSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                try? await secretStore.delete(SecretKeys.feishuWebhookSecret)
-            } else {
-                try await secretStore.set(feishuWebhookSecret, for: SecretKeys.feishuWebhookSecret)
-            }
-
             savedSettingsSnapshot = currentSettingsSnapshot
 
             try? loginItemManager.setEnabled(config.launchAtLogin)
@@ -1553,14 +1541,11 @@ public final class AppViewModel {
             config.localArchiveDirectory,
             config.activePushProvider?.rawValue ?? "none",
             String(config.feishu.enabled),
-            config.feishu.mode.rawValue,
             config.feishu.appID,
             feishuAppSecret,
             config.feishu.rootFolderToken,
             config.feishu.receiveID,
             config.feishu.receiveIDType.rawValue,
-            config.feishu.webhookURL,
-            feishuWebhookSecret,
             config.externalWorkerSocketPath ?? "",
             String(describing: config.workerMemoryMode),
         ].joined(separator: "|")
@@ -1651,26 +1636,10 @@ public final class AppViewModel {
         }
     }
 
-    public func sendTestFeishuCard() async {
+    public func sendTestFeishuMessage() async {
         isTestingFeishu = true
         feishuTestResult = nil
         defer { isTestingFeishu = false }
-
-        if config.feishu.mode == .webhook {
-            let webhookURL = config.feishu.webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            let secret = feishuWebhookSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-            let notifier = FeishuWebhookNotifier(
-                webhookURL: webhookURL,
-                signingSecret: secret.isEmpty ? nil : secret
-            )
-            do {
-                try await notifier.sendTest()
-                feishuTestResult = "测试卡片发送成功"
-            } catch {
-                feishuTestResult = "发送失败: \(error.localizedDescription)"
-            }
-            return
-        }
 
         let appID = config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1689,7 +1658,7 @@ public final class AppViewModel {
         )
         do {
             try await notifier.sendTest()
-            feishuTestResult = "测试卡片发送成功"
+            feishuTestResult = "测试消息发送成功"
         } catch {
             feishuTestResult = "发送失败: \(error.localizedDescription)"
         }
@@ -1963,11 +1932,9 @@ public final class AppViewModel {
             "AI API Key: \(aiAPIKey.isEmpty ? "<empty>" : "***REDACTED***")",
             "Active Push Provider: \(config.activePushProvider?.rawValue ?? "none")",
             "Feishu Enabled: \(config.feishu.enabled)",
-            "Feishu Mode: \(config.feishu.mode.rawValue)",
             "Feishu App ID: \(config.feishu.appID.isEmpty ? "<empty>" : redactToken(config.feishu.appID))",
             "Feishu App Secret: \(feishuAppSecret.isEmpty ? "<empty>" : "***REDACTED***")",
             "Feishu Root Folder: \(config.feishu.rootFolderToken.isEmpty ? "<empty>" : redactToken(config.feishu.rootFolderToken))",
-            "Feishu Webhook Configured: \(!config.feishu.webhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)",
             "Models Ready: \(modelStatus.ready)",
             "Recent Recordings Count: \(allRecordings.count)",
             "",
@@ -2045,40 +2012,28 @@ public final class AppViewModel {
         let feishuSecret = feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         switch config.activePushProvider {
         case .feishu:
-            switch config.feishu.mode {
-            case .webhook:
-                let webhookURL = config.feishu.webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !webhookURL.isEmpty {
-                    let webhookSecret = feishuWebhookSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-                    notifiers.append(FeishuWebhookNotifier(
-                        webhookURL: webhookURL,
-                        signingSecret: webhookSecret.isEmpty ? nil : webhookSecret
+            if !config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !feishuSecret.isEmpty {
+                let authClient = FeishuAuthClient(appID: config.feishu.appID, appSecret: feishuSecret)
+                let folderToken = FeishuSetupHelper.extractFolderToken(from: config.feishu.rootFolderToken)
+                if !folderToken.isEmpty {
+                    archives.append(FeishuDocArchive(
+                        authClient: authClient,
+                        rootFolderToken: folderToken,
+                        cacheLookup: { key in
+                            try? await stateStore.getAppState(key: key)
+                        },
+                        cacheStore: { key, value in
+                            try? await stateStore.setAppState(key: key, value: value)
+                        }
                     ))
                 }
-            case .selfBuiltApp:
-                if !config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   !feishuSecret.isEmpty {
-                    let authClient = FeishuAuthClient(appID: config.feishu.appID, appSecret: feishuSecret)
-                    let folderToken = FeishuSetupHelper.extractFolderToken(from: config.feishu.rootFolderToken)
-                    if !folderToken.isEmpty {
-                        archives.append(FeishuDocArchive(
-                            authClient: authClient,
-                            rootFolderToken: folderToken,
-                            cacheLookup: { key in
-                                try? await stateStore.getAppState(key: key)
-                            },
-                            cacheStore: { key, value in
-                                try? await stateStore.setAppState(key: key, value: value)
-                            }
-                        ))
-                    }
-                    if !config.feishu.receiveID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        notifiers.append(FeishuBotCardNotifier(
-                            authClient: authClient,
-                            receiveID: config.feishu.receiveID,
-                            receiveIDType: config.feishu.receiveIDType
-                        ))
-                    }
+                if !config.feishu.receiveID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    notifiers.append(FeishuBotCardNotifier(
+                        authClient: authClient,
+                        receiveID: config.feishu.receiveID,
+                        receiveIDType: config.feishu.receiveIDType
+                    ))
                 }
             }
         case nil:

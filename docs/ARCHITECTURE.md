@@ -32,7 +32,7 @@ flowchart TD
     Local --> Preview["MarkdownHTMLRenderer & MarkdownPreviewView<br/>(内置原生预览 + 时间戳回听联动)"]
     Post --> Convert["MarkdownDocumentConverter<br/>(富文本块级转换)"]
     Convert --> FeishuDoc["FeishuDocArchive<br/>(云文档 + 按月目录)"]
-    FeishuDoc --> Notify["FeishuBotCardNotifier / FeishuWebhookNotifier"]
+    FeishuDoc --> Notify["FeishuBotCardNotifier<br/>(推送飞书云文档链接)"]
 ```
 
 核心设计取舍：
@@ -47,7 +47,7 @@ flowchart TD
 
 | Target | 职责 |
 | --- | --- |
-| `ClerkCore` | 核心领域契约（Protocol / DTO）、配置存储（`ClerkConfigStore`）、加密凭证（`FileSecretStore`）、SQLite 状态机（`SQLiteStateStore`）、流水线编排（`PipelineCoordinator`）、AI 后处理（`WorkflowPostProcessor`、`LocalAgentPostProcessor`）、Markdown 转换/预览渲染与归档（`LocalMarkdownArchive`、`MarkdownDocumentConverter`、`MarkdownHTMLRenderer`）、飞书集成（`FeishuDocArchive`、`FeishuBotCardNotifier`、`FeishuWebhookNotifier`、`FeishuSetupHelper`） |
+| `ClerkCore` | 核心领域契约（Protocol / DTO）、配置存储（`ClerkConfigStore`）、加密凭证（`FileSecretStore`）、SQLite 状态机（`SQLiteStateStore`）、流水线编排（`PipelineCoordinator`）、AI 后处理（`WorkflowPostProcessor`、`LocalAgentPostProcessor`）、Markdown 转换/预览渲染与归档（`LocalMarkdownArchive`、`MarkdownDocumentConverter`、`MarkdownHTMLRenderer`）、飞书集成（`FeishuDocArchive`、`FeishuBotCardNotifier`、`FeishuSetupHelper`） |
 | `ClerkMacPlatform` | macOS 平台能力：语音备忘录监听与 `CloudRecordings.db` 只读查询（`VoiceMemosSource`、`CloudRecordingsDBReader`）、文件稳定性检测（`FileStabilizer`）、原生音频重采样（`AudioNormalizer`）、权限检测（`PermissionManager`）、登录启动（`LoginItemManager`）、防休眠（`PowerAssertionManager`） |
 | `ClerkWorkerKit` | Worker 服务端、Unix Domain Socket IPC、模型管理与下载（`ModelManager`）、MLX ASR 提供方（`MlxQwen3ASRProvider`）、双引擎说话人分离提供方（`SpeechToArgmaxDiarizationProvider`）、时间戳对齐策略（`AlignmentStrategies`） |
 | `ClerkWorkerCLI` | `clerk-worker` 可执行入口，打包于 `Clerk.app/Contents/Helpers/clerk-worker` |
@@ -131,5 +131,5 @@ flowchart TD
 - `AlignmentStrategy`：词级时间戳与说话人时间轴对齐策略
 - `PostProcessor`：文本后处理流水线（当前实现：`WorkflowPostProcessor`、`LocalAgentPostProcessor`）
 - `ArchiveTarget`：文档归档目标（当前实现：`LocalMarkdownArchive`、`FeishuDocArchive`）
-- `Notifier`：消息通知渠道（当前实现：`FeishuBotCardNotifier`、`FeishuWebhookNotifier`）
+- `Notifier`：消息通知渠道（当前实现：`FeishuBotCardNotifier`，发送飞书云文档链接纯文本消息）
 - `SecretStore`：敏感凭证加密存储（当前实现：`FileSecretStore`）

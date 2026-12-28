@@ -406,85 +406,69 @@ struct FeishuIntegrationsTests {
         let firstBody = try JSONSerialization.jsonObject(with: first.bodyData) as! [String: Any]
         #expect(first.url.contains("receive_id_type=chat_id"))
         #expect(firstBody["receive_id"] as? String == "oc_chat_123")
-        #expect(firstBody["msg_type"] as? String == "interactive")
+        #expect(firstBody["msg_type"] as? String == "text")
 
-        let cardString = try #require(firstBody["content"] as? String)
-        #expect(cardString.contains("周会纪要（3分5秒）"))
-        #expect(cardString.contains("待办5"))
-        #expect(!cardString.contains("• 待办6"))
-        #expect(cardString.contains("打开飞书文档"))
-        #expect(cardString.contains("https:\\/\\/feishu.cn\\/docx\\/dox_abc") || cardString.contains("https://feishu.cn/docx/dox_abc"))
+        let firstContentString = try #require(firstBody["content"] as? String)
+        let firstContent = try JSONSerialization.jsonObject(with: Data(firstContentString.utf8)) as! [String: Any]
+        #expect(firstContent["text"] as? String == "周会纪要（3分5秒）\nhttps://feishu.cn/docx/dox_abc")
+
+        let second = requests[1]
+        let secondBody = try JSONSerialization.jsonObject(with: second.bodyData) as! [String: Any]
+        #expect(secondBody["msg_type"] as? String == "text")
+        let secondContentString = try #require(secondBody["content"] as? String)
+        let secondContent = try JSONSerialization.jsonObject(with: Data(secondContentString.utf8)) as! [String: Any]
+        #expect(secondContent["text"] as? String == "Clerk 飞书推送测试成功，后续新录音将自动推送飞书云文档链接。")
     }
 
-    @Test func webhookNotifierSendsUnsignedAndSignedInteractiveCards() async throws {
-        let capturedBodies = OSAllocatedUnfairLock<[Data]>(initialState: [])
-        let shouldReturnError = OSAllocatedUnfairLock<Bool>(initialState: false)
-
+    @Test func botNotifierThrowsWhenFeishuDocURLMissing() async throws {
+        let messageCallCount = OSAllocatedUnfairLock(initialState: 0)
         let session = MockURLProtocol.makeSession { request in
-            #expect(request.url?.absoluteString == "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook")
-            let data = MockURLProtocol.requestBodyData(from: request)!
-            capturedBodies.withLock { $0.append(data) }
-
-            if shouldReturnError.withLock({ $0 }) {
+            let path = request.url?.path ?? ""
+            if path == "/open-apis/auth/v3/tenant_access_token/internal" {
                 return try MockURLProtocol.jsonResponse(
                     url: request.url!,
-                    jsonObject: ["code": 19021, "msg": "sign match fail"]
+                    jsonObject: ["code": 0, "msg": "ok", "tenant_access_token": "t-bot-missing", "expire": 7200]
                 )
             }
-            return try MockURLProtocol.jsonResponse(
-                url: request.url!,
-                jsonObject: ["StatusCode": 0, "StatusMessage": "success"]
-            )
+            if path == "/open-apis/im/v1/messages" {
+                messageCallCount.withLock { $0 += 1 }
+                throw IntegrationError.invalidURL("Should not call messages API without feishu_doc URL")
+            }
+            throw IntegrationError.invalidURL("Unhandled path: \(path)")
         }
 
-        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
-        let unsignedNotifier = FeishuWebhookNotifier(
-            webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook",
-            signingSecret: nil,
-            session: session,
-            nowProvider: { fixedDate }
-        )
-        try await unsignedNotifier.sendTest()
-
-        let signedNotifier = FeishuWebhookNotifier(
-            webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook",
-            signingSecret: "sec_webhook_123",
-            session: session,
-            nowProvider: { fixedDate }
+        let authClient = FeishuAuthClient(appID: "cli_1", appSecret: "sec_1", session: session)
+        let notifier = FeishuBotCardNotifier(
+            authClient: authClient,
+            receiveID: "oc_chat_123",
+            receiveIDType: .chatID,
+            session: session
         )
         let artifact = MeetingArtifact(
-            recordingID: "rec-wh-1",
-            title: "Webhook 测试会议",
+            recordingID: "rec-bot-nodoc",
+            title: "无云文档会议",
             category: .meeting,
-            recordedAt: fixedDate,
-            duration: 90,
-            summary: "摘要内容",
+            recordedAt: Date(),
+            duration: 60,
+            summary: "摘要",
             actionItems: [],
             decisions: [],
             keyTopics: [],
             cleanedTranscript: [],
             rawTranscript: []
         )
-        try await signedNotifier.notify(artifact: artifact, archives: [])
 
-        let bodyDataList = capturedBodies.withLock { $0 }
-        #expect(bodyDataList.count == 2)
-        let firstBody = try JSONSerialization.jsonObject(with: bodyDataList[0]) as! [String: Any]
-        let secondBody = try JSONSerialization.jsonObject(with: bodyDataList[1]) as! [String: Any]
-
-        #expect(firstBody["msg_type"] as? String == "interactive")
-        #expect(firstBody["timestamp"] == nil)
-        #expect(firstBody["sign"] == nil)
-
-        #expect(secondBody["msg_type"] as? String == "interactive")
-        #expect(secondBody["timestamp"] as? String == "1700000000")
-        let expectedSign = FeishuWebhookNotifier.computeSignature(timestamp: "1700000000", secret: "sec_webhook_123")
-        #expect(secondBody["sign"] as? String == expectedSign)
-
-        shouldReturnError.withLock { $0 = true }
-        await #expect(throws: IntegrationError.self) {
-            try await signedNotifier.sendTest()
+        do {
+            try await notifier.notify(artifact: artifact, archives: [])
+            Issue.record("Expected missing feishu_doc URL to throw invalidConfiguration")
+        } catch let error as IntegrationError {
+            if case .invalidConfiguration(let message) = error {
+                #expect(message.contains("未生成飞书云文档"))
+            } else {
+                Issue.record("Unexpected IntegrationError: \(error)")
+            }
         }
+        #expect(messageCallCount.withLock { $0 } == 0)
     }
 
     @Test func setupHelperExtractsFolderTokensAndResolvesUsersChatsAndFolder() async throws {
@@ -654,18 +638,5 @@ struct FeishuIntegrationsTests {
         #expect(result.folderURL == "https://feishu.cn/drive/folder/fld_legacy_archive")
         #expect(result.createdNew == false)
         #expect(createCalled.withLock { $0 } == false)
-    }
-
-    @Test func webhookRejectsHTTPAndAcceptsHTTPS() async throws {
-        let httpNotifier = FeishuWebhookNotifier(webhookURL: "http://open.feishu.cn/open-apis/bot/v2/hook/test")
-        do {
-            try await httpNotifier.validateConfig()
-            Issue.record("Expected HTTP webhook URL to be rejected")
-        } catch {
-            #expect(error.localizedDescription.contains("https://"))
-        }
-
-        let httpsNotifier = FeishuWebhookNotifier(webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/test")
-        try await httpsNotifier.validateConfig()
     }
 }

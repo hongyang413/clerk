@@ -2,7 +2,7 @@ import Foundation
 
 public final class FeishuBotCardNotifier: Notifier, Sendable {
     public let id = "feishu_bot_card"
-    public let displayName = "飞书机器人卡片"
+    public let displayName = "飞书消息"
 
     public let authClient: FeishuAuthClient
     public let receiveID: String
@@ -24,6 +24,11 @@ public final class FeishuBotCardNotifier: Notifier, Sendable {
         self.session = session
     }
 
+    public static func makeDocLinkText(artifact: MeetingArtifact, feishuDocURL: String) -> String {
+        let durationText = LocalMarkdownArchive.formatDuration(artifact.duration)
+        return "\(artifact.title)（\(durationText)）\n\(feishuDocURL)"
+    }
+
     public func validateConfig() async throws {
         let trimmed = receiveID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -36,132 +41,30 @@ public final class FeishuBotCardNotifier: Notifier, Sendable {
         try await validateConfig()
 
         let feishuDocURL = archives.first(where: { $0.targetID == "feishu_doc" })?.location
-        let cardPayload = buildInteractiveCard(artifact: artifact, feishuDocURL: feishuDocURL)
-        let cardJSONString = try encodeCardJSONString(cardPayload)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let feishuDocURL, !feishuDocURL.isEmpty else {
+            throw IntegrationError.invalidConfiguration("未生成飞书云文档，无法推送文档链接（请检查飞书归档目录配置）")
+        }
 
-        try await sendCardMessage(content: cardJSONString, uuid: UUID().uuidString)
+        let text = Self.makeDocLinkText(artifact: artifact, feishuDocURL: feishuDocURL)
+        try await sendTextMessage(text: text, uuid: UUID().uuidString)
     }
 
     public func sendTest() async throws {
         try await validateConfig()
-
-        let testArtifact = MeetingArtifact(
-            recordingID: "test-\(UUID().uuidString)",
-            title: "Clerk 飞书通知测试",
-            category: .personalNote,
-            recordedAt: Date(),
-            duration: 65,
-            summary: "这是一条来自 Clerk 的测试通知卡片，说明飞书机器人推送配置已生效。",
-            actionItems: [
-                ActionItem(description: "确认飞书应用凭证与接收目标配置无误", owner: "Clerk", due: nil),
-            ],
-            decisions: [],
-            keyTopics: ["测试"],
-            cleanedTranscript: [],
-            rawTranscript: []
+        try await sendTextMessage(
+            text: "Clerk 飞书推送测试成功，后续新录音将自动推送飞书云文档链接。",
+            uuid: UUID().uuidString
         )
-
-        let cardPayload = buildInteractiveCard(artifact: testArtifact, feishuDocURL: nil)
-        let cardJSONString = try encodeCardJSONString(cardPayload)
-        try await sendCardMessage(content: cardJSONString, uuid: UUID().uuidString)
     }
 
-    public func buildInteractiveCard(
-        artifact: MeetingArtifact,
-        feishuDocURL: String?
-    ) -> [String: AnySendable] {
-        Self.makeInteractiveCard(artifact: artifact, feishuDocURL: feishuDocURL)
-    }
-
-    public static func makeInteractiveCard(
-        artifact: MeetingArtifact,
-        feishuDocURL: String?
-    ) -> [String: AnySendable] {
-        let durationText = LocalMarkdownArchive.formatDuration(artifact.duration)
-        let headerTitle = "\(artifact.title)（\(durationText)）"
-
-        var elements: [AnySendable] = []
-
-        let summaryText = artifact.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clippedSummary = summaryText.count > 600
-            ? String(summaryText.prefix(600)) + "…"
-            : (summaryText.isEmpty ? "（无摘要）" : summaryText)
-
-        elements.append(.object([
-            "tag": .string("div"),
-            "text": .object([
-                "tag": .string("lark_md"),
-                "content": .string("**核心摘要**\n\(clippedSummary)"),
-            ]),
-        ]))
-
-        if !artifact.actionItems.isEmpty {
-            let topItems = artifact.actionItems.prefix(5)
-            let itemLines = topItems.map { item -> String in
-                var meta: [String] = []
-                if let owner = item.owner, !owner.isEmpty { meta.append("@\(owner)") }
-                if let due = item.due, !due.isEmpty { meta.append(due) }
-                let suffix = meta.isEmpty ? "" : "（\(meta.joined(separator: " · "))）"
-                return "• \(item.description)\(suffix)"
-            }
-            var todoContent = "**待办事项**\n\(itemLines.joined(separator: "\n"))"
-            if artifact.actionItems.count > 5 {
-                todoContent += "\n*（共 \(artifact.actionItems.count) 项，其余请在文档中查看）*"
-            }
-            elements.append(.object([
-                "tag": .string("hr"),
-            ]))
-            elements.append(.object([
-                "tag": .string("div"),
-                "text": .object([
-                    "tag": .string("lark_md"),
-                    "content": .string(todoContent),
-                ]),
-            ]))
-        }
-
-        if let feishuDocURL, !feishuDocURL.isEmpty {
-            elements.append(.object([
-                "tag": .string("action"),
-                "actions": .array([
-                    .object([
-                        "tag": .string("button"),
-                        "text": .object([
-                            "tag": .string("plain_text"),
-                            "content": .string("打开飞书文档"),
-                        ]),
-                        "type": .string("primary"),
-                        "url": .string(feishuDocURL),
-                    ]),
-                ]),
-            ]))
-        }
-
-        return [
-            "config": .object([
-                "wide_screen_mode": .bool(true),
-            ]),
-            "header": .object([
-                "template": .string("blue"),
-                "title": .object([
-                    "tag": .string("plain_text"),
-                    "content": .string(headerTitle),
-                ]),
-            ]),
-            "elements": .array(elements),
-        ]
-    }
-
-    private func encodeCardJSONString(_ card: [String: AnySendable]) throws -> String {
-        let data = try JSONEncoder().encode(card)
-        guard let jsonString = String(data: data, encoding: .utf8) else {
-            throw IntegrationError.decodingError("Failed to encode interactive card JSON")
-        }
-        return jsonString
-    }
-
-    private func sendCardMessage(content: String, uuid: String) async throws {
+    private func sendTextMessage(text: String, uuid: String) async throws {
         let token = try await authClient.tenantAccessToken()
+
+        let contentData = try JSONEncoder().encode(TextMessageContent(text: text))
+        guard let contentJSONString = String(data: contentData, encoding: .utf8) else {
+            throw IntegrationError.decodingError("Failed to encode Feishu text message JSON")
+        }
 
         var components = URLComponents(
             url: baseURL.appendingPathComponent("open-apis/im/v1/messages"),
@@ -178,8 +81,8 @@ public final class FeishuBotCardNotifier: Notifier, Sendable {
         request.httpBody = try JSONEncoder().encode(
             SendMessageRequest(
                 receiveID: receiveID.trimmingCharacters(in: .whitespacesAndNewlines),
-                msgType: "interactive",
-                content: content,
+                msgType: "text",
+                content: contentJSONString,
                 uuid: uuid
             )
         )
@@ -204,6 +107,10 @@ public final class FeishuBotCardNotifier: Notifier, Sendable {
             throw IntegrationError.apiError(code: decoded.code, message: decoded.msg)
         }
     }
+}
+
+private struct TextMessageContent: Encodable {
+    let text: String
 }
 
 private struct SendMessageRequest: Encodable {

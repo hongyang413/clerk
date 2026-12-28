@@ -463,81 +463,39 @@ struct OnboardingView: View {
                         )
                     )
 
-                    Picker("接入模式", selection: $viewModel.config.feishu.mode) {
-                        Text("群机器人 Webhook（10 秒免建应用）").tag(FeishuIntegrationMode.webhook)
-                        Text("自建应用（云文档 + 卡片）").tag(FeishuIntegrationMode.selfBuiltApp)
-                    }
-                    .disabled(!viewModel.config.feishu.enabled)
-
-                    if viewModel.config.feishu.mode == .webhook {
-                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
-                            GridRow {
-                                Text("Webhook").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
-                                TextField("https://open.feishu.cn/open-apis/bot/v2/hook/...", text: $viewModel.config.feishu.webhookURL)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            GridRow {
-                                Text("签名密钥").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
-                                SecureField("可选（未开启签名校验可留空）", text: $viewModel.feishuWebhookSecret)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        }
-                        .disabled(!viewModel.config.feishu.enabled)
-                    } else {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Button("打开飞书开放平台") {
-                                    viewModel.openFeishuOpenPlatform()
-                                }
-                                .buttonStyle(.clerkSecondary)
-                                .controlSize(.small)
-
-                                Button("复制权限 JSON") {
-                                    viewModel.copyFeishuPermissionsJSON()
-                                }
-                                .buttonStyle(.clerkSecondary)
-                                .controlSize(.small)
-                            }
-
-                            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
-                                GridRow {
-                                    Text("App ID").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
-                                    TextField("cli_...", text: $viewModel.config.feishu.appID)
-                                        .textFieldStyle(.roundedBorder)
-                                }
-                                GridRow {
-                                    Text("App Secret").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
-                                    SecureField("输入 App Secret", text: $viewModel.feishuAppSecret)
-                                        .textFieldStyle(.roundedBorder)
-                                }
-                            }
-
-                            Text("进入主工作台后，可在「推送配置」设置中一键自动查找接收人并创建归档目录。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .disabled(!viewModel.config.feishu.enabled)
-                    }
-
-                    if viewModel.config.feishu.mode == .webhook {
-                        HStack {
-                            Button("发送测试卡片") {
-                                Task {
-                                    await viewModel.sendTestFeishuCard()
-                                }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button("打开飞书开放平台") {
+                                viewModel.openFeishuOpenPlatform()
                             }
                             .buttonStyle(.clerkSecondary)
-                            .disabled(viewModel.isTestingFeishu || !viewModel.config.feishu.enabled)
+                            .controlSize(.small)
 
-                            if viewModel.isTestingFeishu {
-                                ProgressView().controlSize(.small)
-                            } else if let result = viewModel.feishuTestResult {
-                                Text(result)
-                                    .font(.caption)
-                                    .foregroundStyle(result.contains("成功") ? .green : .red)
+                            Button("复制权限 JSON") {
+                                viewModel.copyFeishuPermissionsJSON()
+                            }
+                            .buttonStyle(.clerkSecondary)
+                            .controlSize(.small)
+                        }
+
+                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                            GridRow {
+                                Text("App ID").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
+                                TextField("cli_...", text: $viewModel.config.feishu.appID)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            GridRow {
+                                Text("App Secret").font(.caption).foregroundStyle(.secondary).frame(width: 80, alignment: .trailing)
+                                SecureField("输入 App Secret", text: $viewModel.feishuAppSecret)
+                                    .textFieldStyle(.roundedBorder)
                             }
                         }
+
+                        Text("进入主工作台后，可在「推送配置」设置中一键自动查找接收人并创建归档目录，自动生成飞书云文档并推送文档链接。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
+                    .disabled(!viewModel.config.isPushProviderEnabled(.feishu))
                 }
                     .padding(.top, 8)
                 }

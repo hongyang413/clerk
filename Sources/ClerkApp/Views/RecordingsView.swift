@@ -199,8 +199,8 @@ struct RecordingsView: View {
                     let title = displayTitle(record)
                     let alreadyPushed = viewModel.pushDocURL(for: record.id) != nil
                     Text(alreadyPushed
-                        ? "将为「\(title)」新建一篇飞书云文档并发送消息卡片（不会覆盖旧文档）。"
-                        : "将为「\(title)」创建飞书云文档并发送消息卡片。")
+                        ? "将为「\(title)」新建一篇飞书云文档并推送文档链接（不会覆盖旧文档）。"
+                        : "将为「\(title)」创建飞书云文档并推送文档链接。")
                 }
                 .alert("需要完善配置", isPresented: Binding(
                     get: { configGuidance != nil },

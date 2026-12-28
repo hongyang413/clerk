@@ -172,11 +172,13 @@ struct ClerkConfigStoreTests {
         #expect(decoded == modern)
     }
 
-    @Test("Backward-compatible FeishuConfig decoding and webhook mode round-trip")
+    @Test("Backward-compatible FeishuConfig decoding ignores legacy webhook fields")
     func feishuConfigDecodingAndRoundTrip() throws {
         let legacyJSON = """
         {
           "enabled": true,
+          "mode": "webhook",
+          "webhookURL": "https://open.feishu.cn/open-apis/bot/v2/hook/abc123",
           "appID": "cli_legacy",
           "rootFolderToken": "fld_legacy",
           "receiveID": "ou_legacy",
@@ -185,19 +187,21 @@ struct ClerkConfigStoreTests {
         """
         let decoded = try JSONDecoder().decode(FeishuConfig.self, from: Data(legacyJSON.utf8))
         #expect(decoded.enabled == true)
-        #expect(decoded.mode == .selfBuiltApp)
-        #expect(decoded.webhookURL == "")
         #expect(decoded.appID == "cli_legacy")
+        #expect(decoded.rootFolderToken == "fld_legacy")
+        #expect(decoded.receiveID == "ou_legacy")
+        #expect(decoded.receiveIDType == .openID)
 
-        var webhookConfig = FeishuConfig(
+        let modern = FeishuConfig(
             enabled: true,
-            mode: .webhook,
-            webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/abc123"
+            appID: "cli_modern",
+            rootFolderToken: "fld_modern",
+            receiveID: "oc_modern",
+            receiveIDType: .chatID
         )
-        webhookConfig.receiveID = ""
-        let encoded = try JSONEncoder().encode(webhookConfig)
+        let encoded = try JSONEncoder().encode(modern)
         let roundTripped = try JSONDecoder().decode(FeishuConfig.self, from: encoded)
-        #expect(roundTripped == webhookConfig)
+        #expect(roundTripped == modern)
     }
 
     @Test("ClerkConfig activePushProvider backward compatibility and round-trip")

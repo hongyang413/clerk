@@ -269,13 +269,8 @@ struct MainWorkspaceView: View {
 
     private var isActivePushConfigured: Bool {
         guard viewModel.config.activePushProvider == .feishu else { return false }
-        switch viewModel.config.feishu.mode {
-        case .webhook:
-            return !viewModel.config.feishu.webhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .selfBuiltApp:
-            return !viewModel.config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !viewModel.feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        return !viewModel.config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !viewModel.feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var pushStatusBadgeTitle: String {
@@ -295,8 +290,7 @@ struct MainWorkspaceView: View {
     private var pushStatusHelp: String {
         if let provider = viewModel.config.activePushProvider {
             if isActivePushConfigured {
-                let modeLabel = viewModel.config.feishu.mode == .webhook ? "群机器人 Webhook" : "自建应用"
-                return "\(provider.displayName)推送已开启（\(modeLabel)），点击前往推送配置"
+                return "\(provider.displayName)推送已开启，点击前往推送配置"
             }
             return "已启用\(provider.displayName)推送，但凭证尚未填写完整，点击前往配置"
         }

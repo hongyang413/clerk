@@ -73,7 +73,7 @@ enum RecordingDisplay {
         switch channelID {
         case "local_markdown": return "本地"
         case "feishu_doc": return "飞书文档"
-        case "feishu_bot_card": return "飞书卡片"
+        case "feishu_bot_card": return "飞书消息"
         case "feishu_webhook": return "飞书 Webhook"
         default: return channelID
         }
