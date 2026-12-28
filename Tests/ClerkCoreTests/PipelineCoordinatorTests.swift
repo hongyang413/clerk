@@ -375,4 +375,73 @@ struct PipelineCoordinatorTests {
         let restored = try await stateStore.recording(id: rec.id)
         #expect(restored?.status == .done)
     }
+
+    @Test("Debug logs are preserved under _debug when post-processing fails")
+    func preservesDebugLogsOnFailure() async throws {
+        struct FailingDebugPostProcessor: PostProcessor {
+            let id = "failing_debug"
+            func process(transcript: AlignedTranscript, context: RecordingContext) async throws -> MeetingArtifact {
+                if let debugPath = context.debugOutputDirectory {
+                    let dir = URL(fileURLWithPath: debugPath, isDirectory: true)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try "debug io".write(
+                        to: dir.appendingPathComponent("05_local_agent_io.log"),
+                        atomically: true,
+                        encoding: .utf8
+                    )
+                }
+                throw LocalAgentError.timedOut(seconds: 600)
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-pipeline-debug-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceFile = tempDir.appendingPathComponent("meeting.m4a")
+        try Data("AUDIO".utf8).write(to: sourceFile)
+        let archiveDir = tempDir.appendingPathComponent("archive", isDirectory: true)
+        let stagingDir = tempDir.appendingPathComponent("staging", isDirectory: true)
+
+        let stateStore = try SQLiteStateStore(databaseURL: tempDir.appendingPathComponent("state.sqlite"))
+        var mutableConfig = ClerkConfig()
+        mutableConfig.debugModeEnabled = true
+        mutableConfig.localArchiveDirectory = archiveDir.path
+        let config = mutableConfig
+
+        let coordinator = PipelineCoordinator(
+            stateStore: stateStore,
+            configProvider: { config },
+            normalizer: MockAudioNormalizer(duration: 12.0),
+            workerClient: MockWorkerClient(),
+            postProcessor: FailingDebugPostProcessor(),
+            archiveTargets: [MockArchiveTarget(id: "local_markdown", displayName: "Local")],
+            notifiers: [],
+            stagingDirectory: stagingDir,
+            artifactsDirectory: tempDir.appendingPathComponent("artifacts")
+        )
+
+        let audio = DiscoveredAudio(
+            sourceID: "vm-debug-fail",
+            fileURL: sourceFile,
+            title: "Debug Fail Test",
+            recordedAt: Date(),
+            contentHash: "hash_debug_fail"
+        )
+        let rec = try await coordinator.enqueue(audio)!
+        await coordinator.drainQueue()
+
+        let failedRec = try await stateStore.recording(id: rec.id)
+        #expect(failedRec?.status == .failed)
+        let stagingEntries = (try? FileManager.default.contentsOfDirectory(atPath: stagingDir.path)) ?? []
+        #expect(stagingEntries.isEmpty)
+
+        let debugRoot = archiveDir.appendingPathComponent("_debug", isDirectory: true)
+        let failedFolders = try FileManager.default.contentsOfDirectory(atPath: debugRoot.path)
+        #expect(failedFolders.count == 1)
+        #expect(failedFolders[0].hasPrefix("\(rec.id)-") && failedFolders[0].hasSuffix("-failed"))
+        let savedLog = debugRoot.appendingPathComponent(failedFolders[0]).appendingPathComponent("05_local_agent_io.log")
+        #expect(try String(contentsOf: savedLog, encoding: .utf8) == "debug io")
+    }
 }

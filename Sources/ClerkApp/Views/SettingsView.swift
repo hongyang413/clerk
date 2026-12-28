@@ -406,6 +406,7 @@ struct RemoteAISettingsView: View {
     @State private var showAdvanced = false
     @State private var glossaryDraft = ""
     @State private var hasLoadedGlossary = false
+    @State private var showCustomAgentModelField = false
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
@@ -583,6 +584,55 @@ struct RemoteAISettingsView: View {
         )
     }
 
+    private var localAgentModelSelectionBinding: Binding<String> {
+        let cliDefaultToken = "__cli_default__"
+        let customToken = "__custom__"
+        return Binding(
+            get: {
+                let local = viewModel.config.ai.localAgent
+                if showCustomAgentModelField {
+                    return customToken
+                }
+                if local.followCLIDefaultModel {
+                    return cliDefaultToken
+                }
+                let effective = local.effectiveModel ?? ""
+                if effective.isEmpty {
+                    return cliDefaultToken
+                }
+                if viewModel.availableLocalAgentModels.contains(where: { $0.id == effective }) {
+                    return effective
+                }
+                return customToken
+            },
+            set: { newValue in
+                if newValue == cliDefaultToken {
+                    showCustomAgentModelField = false
+                    viewModel.selectLocalAgentModel(id: nil, followCLIDefault: true)
+                } else if newValue == customToken {
+                    showCustomAgentModelField = true
+                } else {
+                    showCustomAgentModelField = false
+                    viewModel.selectLocalAgentModel(id: newValue, followCLIDefault: false)
+                }
+            }
+        )
+    }
+
+    private var localAgentEffortBinding: Binding<LocalAgentReasoningEffort> {
+        Binding(
+            get: { viewModel.config.ai.localAgent.reasoningEffort },
+            set: { viewModel.selectLocalAgentReasoningEffort($0) }
+        )
+    }
+
+    private func localAgentModelOptionLabel(_ option: LocalAgentModelOption, provider: LocalAgentProvider) -> String {
+        if option.id == provider.recommendedDefaultModel {
+            return "\(option.displayName)（推荐）"
+        }
+        return option.displayName
+    }
+
     @ViewBuilder
     private var localAgentConfigControls: some View {
         let provider = viewModel.config.ai.localAgent.provider
@@ -591,6 +641,9 @@ struct RemoteAISettingsView: View {
             ForEach(LocalAgentProvider.allCases) { item in
                 Text(item.displayName).tag(item)
             }
+        }
+        .onChange(of: provider) { _, _ in
+            showCustomAgentModelField = false
         }
 
         if viewModel.isDetectingLocalAgent {
@@ -681,14 +734,103 @@ struct RemoteAISettingsView: View {
             ClerkInlineTipBanner(tone: .info, message: feedback)
         }
 
+        if viewModel.localAgentDetectedPath != nil {
+            HStack(spacing: 8) {
+                Picker(selection: localAgentModelSelectionBinding) {
+                    ForEach(viewModel.availableLocalAgentModels) { option in
+                        Text(localAgentModelOptionLabel(option, provider: provider))
+                            .tag(option.id)
+                    }
+                    if let cliDefault = viewModel.localAgentModelCatalog?.cliDefaultModel, !cliDefault.isEmpty {
+                        Text("跟随 CLI 默认（\(cliDefault)）").tag("__cli_default__")
+                    } else {
+                        Text("跟随 CLI 默认").tag("__cli_default__")
+                    }
+                    Text("自定义模型…").tag("__custom__")
+                } label: {
+                    ClerkLabelWithTip(
+                        title: "推理模型",
+                        summary: "自动探测当前 \(provider.binaryName) 账号或配置下可用的模型列表。",
+                        detail: provider == .antigravity
+                            ? "默认推荐 Gemini Helium（全订阅档位可用、速度快且额度消耗低）。"
+                            : "默认跟随你在 codex 中的配置；若已配置自定义模型也会自动出现在下拉列表中。"
+                    )
+                }
+
+                if viewModel.isLoadingLocalAgentModels {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button {
+                        Task { await viewModel.refreshLocalAgentModels() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.clerkSubtleIcon)
+                    .help("重新读取 \(provider.binaryName) 可用模型列表")
+                }
+            }
+
+            if localAgentModelSelectionBinding.wrappedValue == "__custom__" {
+                LabeledContent {
+                    TextField(
+                        "",
+                        text: Binding(
+                            get: { viewModel.config.ai.localAgent.model },
+                            set: { newValue in
+                                viewModel.config.ai.localAgent.followCLIDefaultModel = false
+                                viewModel.config.ai.localAgent.model = newValue
+                                viewModel.aiTestResult = nil
+                            }
+                        ),
+                        prompt: Text(provider == .antigravity ? "例如 gemini-helium" : "例如 gpt-5")
+                    )
+                    .focused($focusedField, equals: .agentModel)
+                    .onSubmit {
+                        viewModel.autoSaveNow()
+                    }
+                } label: {
+                    ClerkLabelWithTip(
+                        title: "自定义模型 ID",
+                        summary: provider == .codex
+                            ? "向 codex 传递 -m 参数指定模型。"
+                            : "向 agy 传递 --model 参数指定模型。"
+                    )
+                }
+            }
+
+            let efforts = viewModel.availableLocalAgentEfforts
+            if efforts == [.cliDefault] {
+                LabeledContent {
+                    Text("跟随 CLI 默认（当前模型不支持单独调节）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } label: {
+                    ClerkLabelWithTip(
+                        title: "思考级别",
+                        summary: "控制模型在总结与声纹归并时的推理深度。",
+                        detail: "当前所选模型不区分思考级别。"
+                    )
+                }
+            } else {
+                Picker(selection: localAgentEffortBinding) {
+                    ForEach(efforts) { effort in
+                        Text(effort.displayName).tag(effort)
+                    }
+                } label: {
+                    ClerkLabelWithTip(
+                        title: "思考级别",
+                        summary: "控制模型在总结与声纹归并时的推理深度，选项随所选模型动态适配。",
+                        detail: "「低」最快最省额度；「中」兼顾速度与多人声纹归并质量；「高」适合极复杂会议。"
+                    )
+                }
+            }
+        }
+
         Toggle(isOn: $viewModel.config.ai.localAgent.allowArchiveReadAccess) {
-            let detail = provider == .codex
-                ? "Codex 模式下仅生成临时只读摘要副本供参考，不会授予真实归档目录访问或写入权限。"
-                : "仅授予只读权限，不会修改或删除你的任何文件。"
             ClerkLabelWithTip(
                 title: "允许参考历史纪要（只读）",
-                summary: "允许本地 Agent 在总结时只读参考本地归档目录中的历史会议纪要，更容易识别熟人称呼与项目背景。",
-                detail: detail,
+                summary: "允许本地 Agent 在总结时只读参考本地归档目录中的历史会议纪要摘要索引，更容易识别熟人称呼与项目背景。",
+                detail: "Clerk 仅在临时工作目录生成有容量上限的只读摘要索引 archive_context.md（自动排除对话实录与调试目录），不会授予真实归档目录写入或遍历权限。",
                 badge: "只读"
             )
         }
@@ -886,35 +1028,13 @@ struct RemoteAISettingsView: View {
 
                     HStack {
                         ClerkLabelWithTip(
-                            title: "指定模型（可选）",
-                            summary: provider == .codex
-                                ? "向 codex 传递 -m 参数指定推理模型。"
-                                : "向 agy 传递 --model 参数指定推理模型。",
-                            detail: "留空则使用你在 \(provider.binaryName) 中配置的默认模型。"
-                        )
-                        Spacer()
-                        TextField(
-                            "留空使用默认",
-                            text: $viewModel.config.ai.localAgent.model,
-                            prompt: Text("留空使用默认")
-                        )
-                        .frame(width: 180)
-                        .multilineTextAlignment(.trailing)
-                        .focused($focusedField, equals: .agentModel)
-                        .onSubmit {
-                            viewModel.autoSaveNow()
-                        }
-                    }
-
-                    HStack {
-                        ClerkLabelWithTip(
                             title: "执行超时上限（秒）",
                             summary: "单条录音交给本地 Agent 总结的最长等待时间，范围 60–1800 秒。",
                             detail: "超时后会自动终止子进程并标记失败，你可以随时重试或切回云端 API。"
                         )
                         Spacer()
                         TextField(
-                            "300",
+                            "600",
                             value: $viewModel.config.ai.localAgent.timeoutSeconds,
                             format: .number
                         )

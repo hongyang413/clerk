@@ -203,6 +203,85 @@ public enum AIExecutionMode: String, Codable, Sendable, CaseIterable, Identifiab
     }
 }
 
+public enum LocalAgentReasoningEffort: String, Codable, Sendable, CaseIterable, Identifiable {
+    case cliDefault = "cli_default"
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+    case xhigh = "xhigh"
+    case max = "max"
+
+    public var id: String { rawValue }
+
+    public var cliValue: String? {
+        self == .cliDefault ? nil : rawValue
+    }
+
+    public var displayName: String {
+        switch self {
+        case .cliDefault: return "跟随 CLI 默认"
+        case .low: return "低（更快）"
+        case .medium: return "中（推荐）"
+        case .high: return "高（深度推理）"
+        case .xhigh: return "极高（XHigh）"
+        case .max: return "最大（Max）"
+        }
+    }
+
+    public static let canonicalOrder: [LocalAgentReasoningEffort] = [.low, .medium, .high, .xhigh, .max]
+
+    public static func recommendedDefault(forSupportedEfforts supported: [LocalAgentReasoningEffort]) -> LocalAgentReasoningEffort {
+        if supported.contains(.medium) {
+            return .medium
+        }
+        if supported.contains(.low) {
+            return .low
+        }
+        return supported.first ?? .cliDefault
+    }
+}
+
+public struct LocalAgentModelOption: Sendable, Equatable, Identifiable, Hashable {
+    public let id: String
+    public let displayName: String
+    public let supportedEfforts: [LocalAgentReasoningEffort]
+    public let defaultEffort: LocalAgentReasoningEffort?
+    public let effortVariantIDs: [LocalAgentReasoningEffort: String]
+
+    public init(
+        id: String,
+        displayName: String,
+        supportedEfforts: [LocalAgentReasoningEffort],
+        defaultEffort: LocalAgentReasoningEffort? = nil,
+        effortVariantIDs: [LocalAgentReasoningEffort: String] = [:]
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.supportedEfforts = supportedEfforts
+        self.defaultEffort = defaultEffort
+        self.effortVariantIDs = effortVariantIDs
+    }
+}
+
+public struct LocalAgentModelCatalog: Sendable, Equatable {
+    public let provider: LocalAgentProvider
+    public let models: [LocalAgentModelOption]
+    public let cliDefaultModel: String?
+    public let isFallback: Bool
+
+    public init(
+        provider: LocalAgentProvider,
+        models: [LocalAgentModelOption],
+        cliDefaultModel: String? = nil,
+        isFallback: Bool = false
+    ) {
+        self.provider = provider
+        self.models = models
+        self.cliDefaultModel = cliDefaultModel
+        self.isFallback = isFallback
+    }
+}
+
 public enum LocalAgentProvider: String, Codable, Sendable, CaseIterable, Identifiable {
     case antigravity = "antigravity"
     case codex = "codex"
@@ -251,6 +330,67 @@ public enum LocalAgentProvider: String, Codable, Sendable, CaseIterable, Identif
         }
     }
 
+    public var recommendedDefaultModel: String? {
+        switch self {
+        case .antigravity: return "gemini-helium"
+        case .codex: return nil
+        }
+    }
+
+    public var defaultReasoningEffort: LocalAgentReasoningEffort {
+        switch self {
+        case .antigravity: return .medium
+        case .codex: return .low
+        }
+    }
+
+    public var fallbackModelOptions: [LocalAgentModelOption] {
+        switch self {
+        case .antigravity:
+            let efforts: [LocalAgentReasoningEffort] = [.low, .medium, .high, .xhigh]
+            return [
+                LocalAgentModelOption(
+                    id: "gemini-helium",
+                    displayName: "Gemini Helium",
+                    supportedEfforts: efforts,
+                    defaultEffort: .medium,
+                    effortVariantIDs: [
+                        .low: "gemini-helium-low",
+                        .medium: "gemini-helium-medium",
+                        .high: "gemini-helium-high",
+                        .xhigh: "gemini-helium-xhigh",
+                    ]
+                ),
+                LocalAgentModelOption(
+                    id: "gemini-4-hydrogen",
+                    displayName: "Gemini Hydrogen",
+                    supportedEfforts: efforts,
+                    defaultEffort: .medium,
+                    effortVariantIDs: [
+                        .low: "gemini-4-hydrogen-low",
+                        .medium: "gemini-4-hydrogen-medium",
+                        .high: "gemini-4-hydrogen-high",
+                        .xhigh: "gemini-4-hydrogen-xhigh",
+                    ]
+                ),
+                LocalAgentModelOption(
+                    id: "gemini-4-neon",
+                    displayName: "Gemini Neon",
+                    supportedEfforts: efforts,
+                    defaultEffort: .medium,
+                    effortVariantIDs: [
+                        .low: "gemini-4-neon-low",
+                        .medium: "gemini-4-neon-medium",
+                        .high: "gemini-4-neon-high",
+                        .xhigh: "gemini-4-neon-xhigh",
+                    ]
+                ),
+            ]
+        case .codex:
+            return []
+        }
+    }
+
     public var defaultBinaryExamplePath: String {
         switch self {
         case .antigravity: return "例如 /Users/name/.local/bin/agy"
@@ -270,15 +410,30 @@ public struct LocalAgentConfig: Codable, Sendable, Equatable {
     public var provider: LocalAgentProvider
     public var customBinaryPath: String
     public var model: String
+    public var followCLIDefaultModel: Bool
+    public var reasoningEffort: LocalAgentReasoningEffort
     public var allowArchiveReadAccess: Bool
     public var allowMCPTools: Bool
     public var timeoutSeconds: Int
     public var isConnectionVerified: Bool
 
+    public var effectiveModel: String? {
+        if followCLIDefaultModel {
+            return nil
+        }
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return provider.recommendedDefaultModel
+    }
+
     enum CodingKeys: String, CodingKey {
         case provider
         case customBinaryPath
         case model
+        case followCLIDefaultModel
+        case reasoningEffort
         case allowArchiveReadAccess
         case allowMCPTools
         case timeoutSeconds
@@ -289,14 +444,18 @@ public struct LocalAgentConfig: Codable, Sendable, Equatable {
         provider: LocalAgentProvider = .antigravity,
         customBinaryPath: String = "",
         model: String = "",
+        followCLIDefaultModel: Bool = false,
+        reasoningEffort: LocalAgentReasoningEffort? = nil,
         allowArchiveReadAccess: Bool = true,
         allowMCPTools: Bool = false,
-        timeoutSeconds: Int = 300,
+        timeoutSeconds: Int = 600,
         isConnectionVerified: Bool = false
     ) {
         self.provider = provider
         self.customBinaryPath = customBinaryPath
         self.model = model
+        self.followCLIDefaultModel = followCLIDefaultModel
+        self.reasoningEffort = reasoningEffort ?? provider.defaultReasoningEffort
         self.allowArchiveReadAccess = allowArchiveReadAccess
         self.allowMCPTools = allowMCPTools
         self.timeoutSeconds = timeoutSeconds
@@ -305,10 +464,13 @@ public struct LocalAgentConfig: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let defaults = LocalAgentConfig()
-        self.provider = try container.decodeIfPresent(LocalAgentProvider.self, forKey: .provider) ?? defaults.provider
+        let provider = try container.decodeIfPresent(LocalAgentProvider.self, forKey: .provider) ?? .antigravity
+        let defaults = LocalAgentConfig(provider: provider)
+        self.provider = provider
         self.customBinaryPath = try container.decodeIfPresent(String.self, forKey: .customBinaryPath) ?? defaults.customBinaryPath
         self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        self.followCLIDefaultModel = try container.decodeIfPresent(Bool.self, forKey: .followCLIDefaultModel) ?? defaults.followCLIDefaultModel
+        self.reasoningEffort = try container.decodeIfPresent(LocalAgentReasoningEffort.self, forKey: .reasoningEffort) ?? provider.defaultReasoningEffort
         self.allowArchiveReadAccess = try container.decodeIfPresent(Bool.self, forKey: .allowArchiveReadAccess) ?? defaults.allowArchiveReadAccess
         self.allowMCPTools = try container.decodeIfPresent(Bool.self, forKey: .allowMCPTools) ?? defaults.allowMCPTools
         self.timeoutSeconds = try container.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds

@@ -350,10 +350,27 @@ struct ClerkConfigStoreTests {
         let legacy = try JSONDecoder().decode(AIConfig.self, from: Data(legacyJSON.utf8))
         #expect(legacy.executionMode == .remoteAPI)
         #expect(legacy.localAgent.provider == .antigravity)
+        #expect(legacy.localAgent.effectiveModel == "gemini-helium")
+        #expect(legacy.localAgent.reasoningEffort == .medium)
+        #expect(legacy.localAgent.followCLIDefaultModel == false)
         #expect(legacy.localAgent.allowArchiveReadAccess == true)
         #expect(legacy.localAgent.allowMCPTools == false)
-        #expect(legacy.localAgent.timeoutSeconds == 300)
+        #expect(legacy.localAgent.timeoutSeconds == 600)
         #expect(legacy.localAgent.isConnectionVerified == false)
+
+        let legacyCodexJSON = """
+        {
+          "executionMode": "local_agent",
+          "localAgent": {
+            "provider": "codex"
+          }
+        }
+        """
+        let legacyCodex = try JSONDecoder().decode(AIConfig.self, from: Data(legacyCodexJSON.utf8))
+        #expect(legacyCodex.localAgent.provider == .codex)
+        #expect(legacyCodex.localAgent.effectiveModel == nil)
+        #expect(legacyCodex.localAgent.reasoningEffort == .low)
+        #expect(legacyCodex.localAgent.timeoutSeconds == 600)
 
         let configured = AIConfig(
             executionMode: .localAgent,
@@ -361,6 +378,8 @@ struct ClerkConfigStoreTests {
                 provider: .antigravity,
                 customBinaryPath: "/Users/test/.local/bin/agy",
                 model: "gemini-4-hydrogen",
+                followCLIDefaultModel: false,
+                reasoningEffort: .low,
                 allowArchiveReadAccess: true,
                 allowMCPTools: true,
                 timeoutSeconds: 600,
@@ -372,12 +391,22 @@ struct ClerkConfigStoreTests {
         #expect(roundTrip.executionMode == .localAgent)
         #expect(roundTrip.localAgent == configured.localAgent)
 
+        let followDefaultConfig = LocalAgentConfig(
+            provider: .antigravity,
+            model: "gemini-helium",
+            followCLIDefaultModel: true,
+            reasoningEffort: .cliDefault
+        )
+        #expect(followDefaultConfig.effectiveModel == nil)
+
         let codexConfig = AIConfig(
             executionMode: .localAgent,
             localAgent: LocalAgentConfig(
                 provider: .codex,
                 customBinaryPath: "/opt/homebrew/bin/codex",
                 model: "deepseek-flash",
+                followCLIDefaultModel: false,
+                reasoningEffort: .low,
                 allowArchiveReadAccess: true,
                 allowMCPTools: false,
                 timeoutSeconds: 420,

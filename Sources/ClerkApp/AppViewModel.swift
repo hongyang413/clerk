@@ -387,6 +387,8 @@ public final class AppViewModel {
     public var localAgentVersionOutdated: Bool = false
     public var isDetectingLocalAgent: Bool = false
     public var localAgentTerminalFeedback: String?
+    public var localAgentModelCatalog: LocalAgentModelCatalog?
+    public var isLoadingLocalAgentModels: Bool = false
     private var verifiedLocalAgentSignature: String?
     private var verifiedAIConnectionSignatures: [AIProviderPreset: String] = [:]
     public var verifiedAIConnectionSignature: String? {
@@ -473,11 +475,15 @@ public final class AppViewModel {
         config: LocalAgentConfig,
         resolvedBinaryPath: String?
     ) -> String {
-        [
+        let modelKey = config.followCLIDefaultModel
+            ? "__cli_default__"
+            : (config.effectiveModel ?? "")
+        return [
             config.provider.rawValue,
             config.customBinaryPath.trimmingCharacters(in: .whitespacesAndNewlines),
             resolvedBinaryPath ?? "",
-            config.model.trimmingCharacters(in: .whitespacesAndNewlines),
+            modelKey,
+            config.reasoningEffort.rawValue,
         ].joined(separator: "|")
     }
 
@@ -515,13 +521,90 @@ public final class AppViewModel {
 
     public var activeAIStatusDescription: String {
         if config.ai.executionMode == .localAgent {
-            let trimmedModel = config.ai.localAgent.model.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedModel.isEmpty {
-                return "本地 Agent · \(config.ai.localAgent.provider.displayName)"
+            let local = config.ai.localAgent
+            let modelLabel: String
+            if local.followCLIDefaultModel {
+                modelLabel = "默认"
+            } else if let option = selectedLocalAgentModelOption {
+                modelLabel = option.displayName
+            } else if let effective = local.effectiveModel, !effective.isEmpty {
+                modelLabel = effective
+            } else {
+                modelLabel = "默认"
             }
-            return "本地 Agent · \(config.ai.localAgent.provider.displayName) · \(trimmedModel)"
+            if local.reasoningEffort != .cliDefault {
+                return "本地 Agent · \(local.provider.displayName) · \(modelLabel)（\(local.reasoningEffort.rawValue)）"
+            }
+            return "本地 Agent · \(local.provider.displayName) · \(modelLabel)"
         }
         return "\(config.ai.provider.displayName) · \(config.ai.model)"
+    }
+
+    public var availableLocalAgentModels: [LocalAgentModelOption] {
+        let provider = config.ai.localAgent.provider
+        if let catalog = localAgentModelCatalog, catalog.provider == provider {
+            return catalog.models
+        }
+        return provider.fallbackModelOptions
+    }
+
+    public var selectedLocalAgentModelOption: LocalAgentModelOption? {
+        guard !config.ai.localAgent.followCLIDefaultModel,
+              let effective = config.ai.localAgent.effectiveModel else {
+            return nil
+        }
+        return availableLocalAgentModels.first { $0.id == effective }
+    }
+
+    public var availableLocalAgentEfforts: [LocalAgentReasoningEffort] {
+        if let option = selectedLocalAgentModelOption {
+            if option.supportedEfforts.isEmpty {
+                return [.cliDefault]
+            }
+            return [.cliDefault] + option.supportedEfforts
+        }
+        return [.cliDefault, .low, .medium, .high]
+    }
+
+    public func refreshLocalAgentModels() async {
+        guard let executablePath = localAgentDetectedPath else { return }
+        let provider = config.ai.localAgent.provider
+        isLoadingLocalAgentModels = true
+        defer { isLoadingLocalAgentModels = false }
+        let catalog = await LocalAgentBinaryResolver.fetchModelCatalog(
+            provider: provider,
+            executablePath: executablePath
+        )
+        guard config.ai.localAgent.provider == provider else { return }
+        localAgentModelCatalog = catalog
+        clampUnsupportedLocalAgentEffortIfNeeded()
+    }
+
+    public func selectLocalAgentModel(id: String?, followCLIDefault: Bool) {
+        config.ai.localAgent.followCLIDefaultModel = followCLIDefault
+        config.ai.localAgent.model = followCLIDefault ? "" : (id ?? "")
+        clampUnsupportedLocalAgentEffortIfNeeded()
+        aiTestResult = nil
+        autoSaveNow()
+    }
+
+    public func selectLocalAgentReasoningEffort(_ effort: LocalAgentReasoningEffort) {
+        guard effort != config.ai.localAgent.reasoningEffort else { return }
+        config.ai.localAgent.reasoningEffort = effort
+        aiTestResult = nil
+        autoSaveNow()
+    }
+
+    private func clampUnsupportedLocalAgentEffortIfNeeded() {
+        let current = config.ai.localAgent.reasoningEffort
+        guard current != .cliDefault else { return }
+        let supported = availableLocalAgentEfforts
+        if !supported.contains(current) {
+            let nonDefault = supported.filter { $0 != .cliDefault }
+            config.ai.localAgent.reasoningEffort = nonDefault.isEmpty
+                ? .cliDefault
+                : LocalAgentReasoningEffort.recommendedDefault(forSupportedEfforts: nonDefault)
+        }
     }
 
     public var effectiveAIModeLabel: String {
@@ -552,13 +635,20 @@ public final class AppViewModel {
             && verifiedLocalAgentSignature == nil {
             verifiedLocalAgentSignature = currentLocalAgentSignature
         }
+        if detection.executablePath != nil {
+            await refreshLocalAgentModels()
+        }
     }
 
     public func selectLocalAgentProvider(_ provider: LocalAgentProvider) {
         guard provider != config.ai.localAgent.provider else { return }
         config.ai.localAgent.provider = provider
+        config.ai.localAgent.model = ""
+        config.ai.localAgent.followCLIDefaultModel = false
+        config.ai.localAgent.reasoningEffort = provider.defaultReasoningEffort
         config.ai.localAgent.isConnectionVerified = false
         verifiedLocalAgentSignature = nil
+        localAgentModelCatalog = nil
         aiTestResult = nil
         localAgentTerminalFeedback = nil
         localAgentVersionOutdated = false

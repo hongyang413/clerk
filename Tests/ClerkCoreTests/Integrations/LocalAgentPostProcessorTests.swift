@@ -27,20 +27,14 @@ private final class MockLocalAgentCommandRunner: LocalAgentCommandRunning, @unch
 
 @Suite("Integrations: LocalAgentPostProcessor")
 struct LocalAgentPostProcessorTests {
-    @Test("buildAntigravityArguments enforces sandbox, toggles MCP/archive flags, and forwards model")
+    @Test("buildAntigravityArguments enforces sandbox, omits add-dir, and passes model/effort flags")
     func antigravityArgumentConstruction() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("clerk-arg-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
         let defaultConfig = LocalAgentConfig()
         let defaultArgs = LocalAgentPostProcessor.buildAntigravityArguments(
             prompt: "test prompt",
             schemaFilePath: "/tmp/schema.json",
             config: defaultConfig,
-            archiveDirectoryURL: tempDir,
-            timeoutSeconds: 300
+            timeoutSeconds: 600
         )
         #expect(defaultArgs.contains("-p"))
         #expect(defaultArgs.contains("--output-format"))
@@ -49,41 +43,73 @@ struct LocalAgentPostProcessorTests {
         #expect(defaultArgs.contains("/tmp/schema.json"))
         #expect(defaultArgs.contains("--sandbox"))
         #expect(defaultArgs.contains("--print-timeout"))
-        #expect(defaultArgs.contains("300s"))
+        #expect(defaultArgs.contains("600s"))
         #expect(defaultArgs.contains("--disable-slash-commands"))
-        #expect(defaultArgs.contains("--add-dir"))
-        #expect(defaultArgs.contains(tempDir.path))
-        #expect(!defaultArgs.contains("--model"))
+        #expect(!defaultArgs.contains("--add-dir"))
+        #expect(defaultArgs.contains("--model"))
+        #expect(defaultArgs.contains("gemini-helium"))
+        #expect(defaultArgs.contains("--effort"))
+        #expect(defaultArgs.contains("medium"))
 
-        let restrictedConfig = LocalAgentConfig(allowArchiveReadAccess: false)
-        let restrictedArgs = LocalAgentPostProcessor.buildAntigravityArguments(
+        let followDefaultConfig = LocalAgentConfig(
+            followCLIDefaultModel: true,
+            reasoningEffort: .cliDefault
+        )
+        let followDefaultArgs = LocalAgentPostProcessor.buildAntigravityArguments(
             prompt: "test prompt",
             schemaFilePath: "/tmp/schema.json",
-            config: restrictedConfig,
-            archiveDirectoryURL: tempDir,
-            timeoutSeconds: 300
+            config: followDefaultConfig,
+            timeoutSeconds: 600
         )
-        #expect(!restrictedArgs.contains("--add-dir"))
+        #expect(!followDefaultArgs.contains("--model"))
+        #expect(!followDefaultArgs.contains("--effort"))
+
+        let suffixedModelConfig = LocalAgentConfig(
+            model: "gemini-helium-low",
+            reasoningEffort: .high
+        )
+        let suffixedArgs = LocalAgentPostProcessor.buildAntigravityArguments(
+            prompt: "test prompt",
+            schemaFilePath: "/tmp/schema.json",
+            config: suffixedModelConfig,
+            timeoutSeconds: 600
+        )
+        #expect(suffixedArgs.contains("gemini-helium-low"))
+        #expect(!suffixedArgs.contains("--effort"))
+
+        let orchestratorConfig = LocalAgentConfig(
+            model: "gemini-pro-orchestrator-neon",
+            reasoningEffort: .medium
+        )
+        let orchestratorArgs = LocalAgentPostProcessor.buildAntigravityArguments(
+            prompt: "test prompt",
+            schemaFilePath: "/tmp/schema.json",
+            config: orchestratorConfig,
+            timeoutSeconds: 600
+        )
+        #expect(orchestratorArgs.contains("gemini-pro-orchestrator-neon"))
+        #expect(!orchestratorArgs.contains("--effort"))
 
         let extendedConfig = LocalAgentConfig(
             model: "gemini-4-hydrogen",
+            reasoningEffort: .low,
             allowArchiveReadAccess: true,
             allowMCPTools: true,
-            timeoutSeconds: 600
+            timeoutSeconds: 900
         )
         let extendedArgs = LocalAgentPostProcessor.buildAntigravityArguments(
             prompt: "test prompt",
             schemaFilePath: "/tmp/schema.json",
             config: extendedConfig,
-            archiveDirectoryURL: tempDir,
-            timeoutSeconds: 600
+            timeoutSeconds: 900
         )
         #expect(!extendedArgs.contains("--disable-slash-commands"))
-        #expect(extendedArgs.contains("--add-dir"))
-        #expect(extendedArgs.contains(tempDir.path))
+        #expect(!extendedArgs.contains("--add-dir"))
         #expect(extendedArgs.contains("--model"))
         #expect(extendedArgs.contains("gemini-4-hydrogen"))
-        #expect(extendedArgs.contains("600s"))
+        #expect(extendedArgs.contains("--effort"))
+        #expect(extendedArgs.contains("low"))
+        #expect(extendedArgs.contains("900s"))
     }
 
     @Test("decodeEnvelopePayload prefers structured_output and falls back to response")
@@ -240,6 +266,19 @@ struct LocalAgentPostProcessorTests {
         } else {
             Issue.record("Expected processFailed, got \(genericErr)")
         }
+
+        let timeoutErr = LocalAgentPostProcessor.classifyFailure(
+            provider: .antigravity,
+            exitCode: 3,
+            stdout: "",
+            stderr: "[agy] print timeout after 5m0s with turn in progress; returning partial output",
+            timeoutSeconds: 300
+        )
+        if case .timedOut(let seconds) = timeoutErr {
+            #expect(seconds == 300)
+        } else {
+            Issue.record("Expected timedOut(300), got \(timeoutErr)")
+        }
     }
 
     @Test("testConnection succeeds and fails via mock command runner")
@@ -308,6 +347,12 @@ struct LocalAgentPostProcessorTests {
         #expect(defaultArgs.contains("--web-search"))
         #expect(defaultArgs.contains("disabled"))
         #expect(defaultArgs.contains("--no-subagents"))
+        #expect(defaultArgs.contains("--reasoning-summary"))
+        #expect(defaultArgs.contains("none"))
+        #expect(defaultArgs.contains("--verbosity"))
+        #expect(defaultArgs.contains("low"))
+        #expect(defaultArgs.contains("--no-read-memories"))
+        #expect(defaultArgs.contains("--effort"))
         #expect(!defaultArgs.contains("--add-dir"))
         #expect(!defaultArgs.contains("--trust"))
         #expect(!defaultArgs.contains("-m"))
@@ -318,10 +363,12 @@ struct LocalAgentPostProcessorTests {
             schemaFilePath: "/tmp/schema.json",
             outputFilePath: "/tmp/out.json",
             workingDirectoryPath: "/tmp/work",
-            config: LocalAgentConfig(provider: .codex, model: "deepseek-flash")
+            config: LocalAgentConfig(provider: .codex, model: "deepseek-flash", reasoningEffort: .high)
         )
         #expect(customModelArgs.contains("-m"))
         #expect(customModelArgs.contains("deepseek-flash"))
+        #expect(customModelArgs.contains("--effort"))
+        #expect(customModelArgs.contains("high"))
         #expect(!customModelArgs.contains("--add-dir"))
     }
 
@@ -513,5 +560,89 @@ struct LocalAgentPostProcessorTests {
         #expect(perms == 0o700)
         let written = try String(contentsOf: scriptURL, encoding: .utf8)
         #expect(written == codexUpdate)
+    }
+
+    @Test("parseAntigravityModels strips ANSI, groups effort variants, and promotes gemini-helium")
+    func parseAntigravityModelsTest() {
+        let raw = """
+        \u{001B}[2K\r⠋ Fetching available models...
+        gemini-4-neon-high            Gemini Neon (High)
+        gemini-4-neon-low             Gemini Neon (Low)
+        gemini-helium-medium          Gemini Helium (Medium)
+        gemini-helium-high            Gemini Helium (High)
+        gemini-helium-low             Gemini Helium (Low)
+        gemini-helium-xhigh           Gemini Helium (XHigh)
+        gemini-pro-orchestrator-neon  Orchestrator (Neon)
+        """
+        let models = LocalAgentBinaryResolver.parseAntigravityModels(from: raw)
+        #expect(models.first?.id == "gemini-helium")
+        #expect(models.first?.displayName == "Gemini Helium")
+        #expect(models.first?.supportedEfforts == [.low, .medium, .high, .xhigh])
+        #expect(models.first?.defaultEffort == .medium)
+        #expect(models.first?.effortVariantIDs[.xhigh] == "gemini-helium-xhigh")
+
+        let neon = models.first { $0.id == "gemini-4-neon" }
+        #expect(neon?.supportedEfforts == [.low, .high])
+
+        let orchestrator = models.first { $0.id == "gemini-pro-orchestrator-neon" }
+        #expect(orchestrator?.supportedEfforts == [])
+        #expect(orchestrator?.defaultEffort == nil)
+    }
+
+    @Test("parseCodexModels parses JSON catalog, filters visibility, and extracts TOML default model")
+    func parseCodexModelsAndTOML() {
+        let toml = """
+        model_provider = "custom"
+        model = "deepseek-flash" # inline comment
+        [projects."/tmp/demo"]
+        model = "should-ignore-section-key"
+        """
+        #expect(LocalAgentBinaryResolver.parseCodexConfigDefaultModel(from: toml) == "deepseek-flash")
+
+        let stdout = """
+        WARNING: proceeding, even though we could not create PATH aliases
+        {"models":[
+          {"slug":"deepseek-flash","display_name":"DeepSeek V4.1 Flash","visibility":"list","default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"}]},
+          {"slug":"hidden-model","display_name":"Hidden","visibility":"hidden","supported_reasoning_levels":[{"effort":"low"}]}
+        ]}
+        """
+        let parsed = LocalAgentBinaryResolver.parseCodexModels(from: stdout, configTOMLText: toml)
+        #expect(parsed.cliDefaultModel == "deepseek-flash")
+        #expect(parsed.models.count == 1)
+        #expect(parsed.models[0].id == "deepseek-flash")
+        #expect(parsed.models[0].supportedEfforts == [.low, .high, .max])
+        #expect(parsed.models[0].defaultEffort == .high)
+    }
+
+    @Test("writeReadOnlyArchiveSnapshot excludes transcripts and _debug, and trims before discussion section")
+    func archiveSnapshotFiltering() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-snap-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let debugDir = root.appendingPathComponent("_debug", isDirectory: true)
+        try FileManager.default.createDirectory(at: debugDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let noteContent = """
+        # 测试会议
+        ## 一、基本信息
+        - 角色：汤总
+        ## 二、核心结论
+        - 决策完成
+        ## 三、主题讨论精要
+        SHOULD_BE_EXCLUDED_DISCUSSION
+        """
+        try noteContent.write(to: root.appendingPathComponent("note.md"), atomically: true, encoding: .utf8)
+        try "SHOULD_BE_EXCLUDED_TRANSCRIPT".write(to: root.appendingPathComponent("note_对话实录.md"), atomically: true, encoding: .utf8)
+        try "SHOULD_BE_EXCLUDED_DEBUG".write(to: debugDir.appendingPathComponent("debug.md"), atomically: true, encoding: .utf8)
+
+        let dest = root.appendingPathComponent("archive_context.md")
+        let created = LocalAgentPostProcessor.writeReadOnlyArchiveSnapshot(from: root, to: dest)
+        #expect(created == true)
+        let text = try String(contentsOf: dest, encoding: .utf8)
+        #expect(text.contains("汤总"))
+        #expect(text.contains("决策完成"))
+        #expect(!text.contains("SHOULD_BE_EXCLUDED_DISCUSSION"))
+        #expect(!text.contains("SHOULD_BE_EXCLUDED_TRANSCRIPT"))
+        #expect(!text.contains("SHOULD_BE_EXCLUDED_DEBUG"))
     }
 }

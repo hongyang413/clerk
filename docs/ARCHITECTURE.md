@@ -102,10 +102,11 @@ flowchart TD
 除云端 OpenAI 兼容 API 外，Clerk 还提供 `PostProcessor` 的本地 CLI Agent 实现，支持直接调用本机已登录的 **Antigravity (`agy`)** 或 **Codex (`codex`)**：
 
 - **输入预处理与隔离工作目录**：先经 `TranscriptCompressor` 做确定性预清洗与短说话人编号，再将带索引的转写文本（`transcript_indexed.txt`）与输出 JSON Schema 写入独立的临时目录，任务结束自动清理。
+- **动态模型与思考级别选择**：启动检测时分别调用 `agy models` 或 `codex debug models`（辅以 `~/.codex/config.toml` 默认模型回退）动态获取可用模型及其支持的思考级别；默认策略为 `agy` 使用 `gemini-helium` + `medium`、`codex` 跟随 CLI 默认模型 + `low`。
 - **沙箱与只读参数约束**：
-  - `agy`：使用 `--sandbox --output-format json --json-schema`；默认禁用斜杠命令/MCP（仅在用户显式开启 `allowMCPTools` 时放开）；开启 `allowArchiveReadAccess` 时通过 `--add-dir` 只读挂载归档目录。
-  - `codex`：使用 `exec --ephemeral --skip-git-repo-check -s read-only --web-search disabled --no-subagents --output-schema`；开启 `allowArchiveReadAccess` 时仅在临时工作目录生成有容量上限的只读摘要副本 `archive_context.md`，不直接暴露真实归档目录。
-- **失败分类与调试日志**：统一将退出码与 stderr/stdout 归类为未安装、未认证/401、额度耗尽/429、超时或输出解析异常；开启 Debug 模式时将调用参数、Prompt 与原始响应写入 `debug/05_local_agent_io.log`。
+  - `agy`：使用 `--sandbox --output-format json --json-schema` 与 `--model` / `--effort`；默认禁用斜杠命令/MCP（仅在用户显式开启 `allowMCPTools` 时放开）；开启 `allowArchiveReadAccess` 时仅在临时工作目录生成有界只读摘要索引 `archive_context.md`（排除 `*_对话实录.md` 与 `_debug/`）。
+  - `codex`：使用 `exec --ephemeral --skip-git-repo-check -s read-only --web-search disabled --no-subagents --reasoning-summary none --verbosity low --no-read-memories --output-schema` 与可选 `-m` / `--effort`；开启 `allowArchiveReadAccess` 时复用同一份 `archive_context.md` 只读摘要索引，不直接暴露真实归档目录。
+- **失败分类与调试日志**：统一将退出码与 stderr/stdout 归类为未安装、未认证/401、额度耗尽/429、超时（含 `agy` 退出码 3）或输出解析异常；开启 Debug 模式时将调用参数、Prompt 与原始响应写入 `debug/05_local_agent_io.log`，并在任务失败时保留至 `_debug/<recordingID>-<runID>-failed/`。
 
 ### 双文档渲染分离
 

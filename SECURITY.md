@@ -19,7 +19,7 @@
 
 - **音频不出本机**：语音转写与说话人分离均在本地 `clerk-worker` 进程中完成，原始音频文件（`.m4a` / `.wav`）绝不会上传至任何第三方服务器。
 - **远端 LLM 仅接收文本**：仅在开启「AI 总结」并选择「云端模型 API」且配置了 API Key 时，精简后的纯文本转写会发送至你指定的 OpenAI 兼容端点；开启「仅本地模式」则完全无外发请求。
-- **本地 Agent 沙箱边界**：选择「本地 Agent」模式时，Clerk 仅在临时工作目录内以只读/沙箱参数调用本机 CLI（`agy` 使用 `--sandbox`，默认关闭 MCP 扩展工具；`codex` 使用 `exec --ephemeral -s read-only --web-search disabled --no-subagents`）。启用「允许参考历史纪要（只读）」时，`agy` 仅挂载只读目录，`codex` 仅读取临时生成的摘要副本，不会修改或删除你的本地归档文件。
+- **本地 Agent 沙箱边界**：选择「本地 Agent」模式时，Clerk 仅在临时工作目录内以只读/沙箱参数调用本机 CLI（`agy` 使用 `--sandbox`，默认关闭 MCP 扩展工具；`codex` 使用 `exec --ephemeral -s read-only --web-search disabled --no-subagents --no-read-memories`）。启用「允许参考历史纪要（只读）」时，两者均仅读取临时生成的有界摘要索引副本 `archive_context.md`（排除对话实录与调试目录），不会直接挂载或修改你的本地归档目录。
 - **只读访问语音备忘录**：主进程以只读方式读取 `CloudRecordings.db` 元数据，不会修改或删除你在 Apple「语音备忘录」中的原始录音。
 - **本地 IPC 隔离**：主进程与 `clerk-worker` 通过用户私有目录中的 Unix Domain Socket 通信，权限严格限制为 `0600`。
 - **导出诊断报告脱敏**：导出诊断报告时，会自动将用户主目录路径替换为 `~`，屏蔽录音标题与文件名，并脱敏 `API Key` / `App Secret` / `Bearer` token 与 `sk-*` 模式。但仍建议在提交公开 Issue 前人工核对一眼内容。

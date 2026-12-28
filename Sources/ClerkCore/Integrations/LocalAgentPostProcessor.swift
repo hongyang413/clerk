@@ -23,7 +23,7 @@ public enum LocalAgentError: Error, LocalizedError, Sendable, Equatable {
         case let .quotaExceeded(provider, _):
             return "\(provider.displayName) 当前额度已达上限，请稍后重试或切换为云端 API。"
         case let .timedOut(seconds):
-            return "本地 Agent 执行超时（超过 \(seconds) 秒），请重试或改用云端 API。"
+            return "本地 Agent 执行超时（超过 \(seconds) 秒）。建议在「设置 → AI 总结」中降低思考级别、更换更轻量的模型或调大超时上限后重试。"
         case let .invalidOutput(detail):
             return "本地 Agent 返回结果格式异常：\(detail)"
         case let .processFailed(exitCode, stderr):
@@ -463,6 +463,316 @@ public enum LocalAgentBinaryResolver {
             isVersionOutdated: isOutdated
         )
     }
+
+    // MARK: - Model Catalog Discovery
+
+    public static func stripANSIEscapes(from raw: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"\u{001B}\[[0-9;?]*[ -/]*[@-~]"#) else {
+            return raw
+        }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return regex.stringByReplacingMatches(in: raw, options: [], range: range, withTemplate: "")
+    }
+
+    public static func parseAntigravityModels(from rawOutput: String) -> [LocalAgentModelOption] {
+        let cleaned = stripANSIEscapes(from: rawOutput)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = cleaned.components(separatedBy: "\n")
+
+        let suffixPairs: [(slugSuffix: String, effort: LocalAgentReasoningEffort, labelSuffix: String)] = [
+            ("-xhigh", .xhigh, "(XHigh)"),
+            ("-medium", .medium, "(Medium)"),
+            ("-high", .high, "(High)"),
+            ("-low", .low, "(Low)"),
+            ("-max", .max, "(Max)"),
+        ]
+
+        var order: [String] = []
+        var displayByBase: [String: String] = [:]
+        var effortsByBase: [String: Set<LocalAgentReasoningEffort>] = [:]
+        var variantsByBase: [String: [LocalAgentReasoningEffort: String]] = [:]
+
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if line.localizedCaseInsensitiveContains("fetching available models") {
+                continue
+            }
+
+            let parts: [String]
+            if line.contains("\t") {
+                parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: true).map {
+                    String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } else if let range = line.range(of: #"\s{2,}"#, options: .regularExpression) {
+                let slug = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                parts = [slug, label]
+            } else {
+                continue
+            }
+
+            guard parts.count == 2 else { continue }
+            let slug = parts[0]
+            var displayName = parts[1]
+            guard !slug.isEmpty, !slug.contains(" "), !displayName.isEmpty else { continue }
+
+            var baseSlug = slug
+            var matchedEffort: LocalAgentReasoningEffort?
+            for pair in suffixPairs {
+                if slug.hasSuffix(pair.slugSuffix) {
+                    baseSlug = String(slug.dropLast(pair.slugSuffix.count))
+                    matchedEffort = pair.effort
+                    if displayName.lowercased().hasSuffix(pair.labelSuffix.lowercased()) {
+                        displayName = String(displayName.dropLast(pair.labelSuffix.count))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    break
+                }
+            }
+
+            if !order.contains(baseSlug) {
+                order.append(baseSlug)
+                displayByBase[baseSlug] = displayName
+            }
+            if let matchedEffort {
+                effortsByBase[baseSlug, default: []].insert(matchedEffort)
+                variantsByBase[baseSlug, default: [:]][matchedEffort] = slug
+            }
+        }
+
+        var options: [LocalAgentModelOption] = order.map { baseSlug in
+            let effortSet = effortsByBase[baseSlug] ?? []
+            let sortedEfforts = LocalAgentReasoningEffort.canonicalOrder.filter { effortSet.contains($0) }
+            let defaultEffort: LocalAgentReasoningEffort? = sortedEfforts.isEmpty
+                ? nil
+                : LocalAgentReasoningEffort.recommendedDefault(forSupportedEfforts: sortedEfforts)
+            return LocalAgentModelOption(
+                id: baseSlug,
+                displayName: displayByBase[baseSlug] ?? baseSlug,
+                supportedEfforts: sortedEfforts,
+                defaultEffort: defaultEffort,
+                effortVariantIDs: variantsByBase[baseSlug] ?? [:]
+            )
+        }
+
+        if let heliumIndex = options.firstIndex(where: { $0.id == "gemini-helium" }), heliumIndex > 0 {
+            let helium = options.remove(at: heliumIndex)
+            options.insert(helium, at: 0)
+        }
+        return options
+    }
+
+    public static func parseCodexConfigDefaultModel(from tomlText: String) -> String? {
+        for rawLine in tomlText.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                continue
+            }
+            if trimmed.hasPrefix("[") {
+                break
+            }
+            let uncommented = stripTOMLInlineComment(trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eqIndex = uncommented.firstIndex(of: "=") else { continue }
+            let key = String(uncommented[..<eqIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard key == "model" else { continue }
+            var value = String(uncommented[uncommented.index(after: eqIndex)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if (value.hasPrefix("\"") && value.hasSuffix("\""))
+                || (value.hasPrefix("'") && value.hasSuffix("'")),
+               value.count >= 2 {
+                value.removeFirst()
+                value.removeLast()
+            }
+            let finalValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return finalValue.isEmpty ? nil : finalValue
+        }
+        return nil
+    }
+
+    private static func stripTOMLInlineComment(_ line: String) -> String {
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+        var result = ""
+        for ch in line {
+            if escaped {
+                result.append(ch)
+                escaped = false
+                continue
+            }
+            if inDouble && ch == "\\" {
+                result.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+            } else if ch == "'" && !inDouble {
+                inSingle.toggle()
+            } else if ch == "#" && !inDouble && !inSingle {
+                break
+            }
+            result.append(ch)
+        }
+        return result
+    }
+
+    public static func parseCodexModels(
+        from stdout: String,
+        configTOMLText: String? = nil
+    ) -> (models: [LocalAgentModelOption], cliDefaultModel: String?) {
+        let cliDefaultModel = configTOMLText.flatMap { parseCodexConfigDefaultModel(from: $0) }
+        guard let start = stdout.firstIndex(of: "{"),
+              let end = stdout.lastIndex(of: "}"),
+              start < end else {
+            return (models: [], cliDefaultModel: cliDefaultModel)
+        }
+        let jsonSlice = String(stdout[start...end])
+        guard let data = jsonSlice.data(using: .utf8),
+              let catalog = try? JSONDecoder().decode(CodexDebugModelsPayload.self, from: data) else {
+            return (models: [], cliDefaultModel: cliDefaultModel)
+        }
+
+        var options: [LocalAgentModelOption] = []
+        var seen = Set<String>()
+        for entry in catalog.models {
+            let slug = entry.slug.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !slug.isEmpty else { continue }
+            if let visibility = entry.visibility?.lowercased(), !visibility.isEmpty, visibility != "list" {
+                continue
+            }
+            guard seen.insert(slug).inserted else { continue }
+            let rawDisplay = entry.display_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let displayName = rawDisplay.isEmpty ? slug : rawDisplay
+
+            var effortSet = Set<LocalAgentReasoningEffort>()
+            for level in entry.supported_reasoning_levels ?? [] {
+                if let rawEffort = level.effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   let parsed = LocalAgentReasoningEffort(rawValue: rawEffort),
+                   parsed != .cliDefault {
+                    effortSet.insert(parsed)
+                }
+            }
+            let sortedEfforts = LocalAgentReasoningEffort.canonicalOrder.filter { effortSet.contains($0) }
+            let defaultEffort: LocalAgentReasoningEffort?
+            if let rawDefault = entry.default_reasoning_level?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               let parsedDefault = LocalAgentReasoningEffort(rawValue: rawDefault),
+               parsedDefault != .cliDefault,
+               sortedEfforts.contains(parsedDefault) {
+                defaultEffort = parsedDefault
+            } else {
+                defaultEffort = sortedEfforts.isEmpty
+                    ? nil
+                    : LocalAgentReasoningEffort.recommendedDefault(forSupportedEfforts: sortedEfforts)
+            }
+
+            options.append(LocalAgentModelOption(
+                id: slug,
+                displayName: displayName,
+                supportedEfforts: sortedEfforts,
+                defaultEffort: defaultEffort
+            ))
+        }
+        return (models: options, cliDefaultModel: cliDefaultModel)
+    }
+
+    public static func fetchModelCatalog(
+        provider: LocalAgentProvider,
+        executablePath: String,
+        runner: any LocalAgentCommandRunning = FoundationProcessCommandRunner(),
+        codexConfigPath: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async -> LocalAgentModelCatalog {
+        let workdir = FileManager.default.temporaryDirectory
+        let env = enrichedEnvironment(base: environment)
+
+        switch provider {
+        case .antigravity:
+            let request = LocalAgentCommandRequest(
+                executablePath: executablePath,
+                arguments: ["models"],
+                workingDirectoryURL: workdir,
+                environment: env,
+                timeoutSeconds: 15
+            )
+            if let result = try? await runner.run(request), result.exitCode == 0 {
+                let stdoutText = String(data: result.stdout, encoding: .utf8) ?? ""
+                let stderrText = String(data: result.stderr, encoding: .utf8) ?? ""
+                let combined = stdoutText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stderrText : stdoutText
+                let parsed = parseAntigravityModels(from: combined)
+                if !parsed.isEmpty {
+                    return LocalAgentModelCatalog(
+                        provider: .antigravity,
+                        models: parsed,
+                        cliDefaultModel: nil,
+                        isFallback: false
+                    )
+                }
+            }
+            return LocalAgentModelCatalog(
+                provider: .antigravity,
+                models: provider.fallbackModelOptions,
+                cliDefaultModel: nil,
+                isFallback: true
+            )
+
+        case .codex:
+            let resolvedConfigPath: String
+            if let codexConfigPath, !codexConfigPath.isEmpty {
+                resolvedConfigPath = codexConfigPath
+            } else if let codexHome = environment["CODEX_HOME"], !codexHome.isEmpty {
+                resolvedConfigPath = (codexHome as NSString).appendingPathComponent("config.toml")
+            } else {
+                resolvedConfigPath = "\(NSHomeDirectory())/.codex/config.toml"
+            }
+            let configTOMLText = try? String(contentsOfFile: resolvedConfigPath, encoding: .utf8)
+            let cliDefault = configTOMLText.flatMap { parseCodexConfigDefaultModel(from: $0) }
+
+            let request = LocalAgentCommandRequest(
+                executablePath: executablePath,
+                arguments: ["debug", "models"],
+                workingDirectoryURL: workdir,
+                environment: env,
+                timeoutSeconds: 10
+            )
+            if let result = try? await runner.run(request), result.exitCode == 0 {
+                let stdoutText = String(data: result.stdout, encoding: .utf8) ?? ""
+                let parsed = parseCodexModels(from: stdoutText, configTOMLText: configTOMLText)
+                if !parsed.models.isEmpty {
+                    return LocalAgentModelCatalog(
+                        provider: .codex,
+                        models: parsed.models,
+                        cliDefaultModel: parsed.cliDefaultModel,
+                        isFallback: false
+                    )
+                }
+            }
+
+            if let cliDefault {
+                return LocalAgentModelCatalog(
+                    provider: .codex,
+                    models: [
+                        LocalAgentModelOption(
+                            id: cliDefault,
+                            displayName: cliDefault,
+                            supportedEfforts: [.low, .medium, .high],
+                            defaultEffort: .low
+                        )
+                    ],
+                    cliDefaultModel: cliDefault,
+                    isFallback: true
+                )
+            }
+            return LocalAgentModelCatalog(
+                provider: .codex,
+                models: [],
+                cliDefaultModel: nil,
+                isFallback: true
+            )
+        }
+    }
 }
 
 // MARK: - Local Agent PostProcessor
@@ -506,7 +816,6 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         prompt: String,
         schemaFilePath: String,
         config: LocalAgentConfig,
-        archiveDirectoryURL: URL?,
         timeoutSeconds: Int
     ) -> [String] {
         var args: [String] = [
@@ -519,14 +828,18 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         if !config.allowMCPTools {
             args.append("--disable-slash-commands")
         }
-        if config.allowArchiveReadAccess,
-           let archiveDirectoryURL,
-           FileManager.default.fileExists(atPath: archiveDirectoryURL.path) {
-            args.append(contentsOf: ["--add-dir", archiveDirectoryURL.path])
+        let effortSuffixes = ["-low", "-medium", "-high", "-xhigh", "-max"]
+        let effectiveModel = config.effectiveModel
+        if let effectiveModel {
+            args.append(contentsOf: ["--model", effectiveModel])
         }
-        let trimmedModel = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedModel.isEmpty {
-            args.append(contentsOf: ["--model", trimmedModel])
+        if let effortValue = config.reasoningEffort.cliValue {
+            let loweredModel = effectiveModel?.lowercased() ?? ""
+            let isSuffixed = effortSuffixes.contains(where: { loweredModel.hasSuffix($0) })
+            let isOrchestrator = loweredModel.contains("orchestrator")
+            if !isSuffixed && !isOrchestrator {
+                args.append(contentsOf: ["--effort", effortValue])
+            }
         }
         return args
     }
@@ -568,10 +881,18 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         provider: LocalAgentProvider,
         exitCode: Int32,
         stdout: String,
-        stderr: String
+        stderr: String,
+        timeoutSeconds: Int? = nil
     ) -> LocalAgentError {
         let combined = "\(stderr)\n\(stdout)"
         let lowered = combined.lowercased()
+
+        if (provider == .antigravity && exitCode == 3)
+            || lowered.contains("print timeout")
+            || lowered.contains("timed out") {
+            let resolvedSeconds = timeoutSeconds ?? parseTimeoutSeconds(from: combined) ?? 600
+            return .timedOut(seconds: resolvedSeconds)
+        }
 
         let authSignals = [
             "401", "unauthorized", "not logged in", "unauthenticated",
@@ -596,6 +917,20 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         return .processFailed(exitCode: exitCode, stderr: message)
     }
 
+    private static func parseTimeoutSeconds(from text: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: #"after\s+(?:(\d+)m)?(?:(\d+)s)?"#, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: nsRange) else {
+            return nil
+        }
+        let minutes = Range(match.range(at: 1), in: text).flatMap { Int(text[$0]) } ?? 0
+        let seconds = Range(match.range(at: 2), in: text).flatMap { Int(text[$0]) } ?? 0
+        let total = minutes * 60 + seconds
+        return total > 0 ? total : nil
+    }
+
     // MARK: - Codex Argument, Payload & Read-Only Archive Helpers
 
     public static func buildCodexArguments(
@@ -616,10 +951,15 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
             "-o", outputFilePath,
             "--web-search", "disabled",
             "--no-subagents",
+            "--reasoning-summary", "none",
+            "--verbosity", "low",
+            "--no-read-memories",
         ]
-        let trimmedModel = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedModel.isEmpty {
-            args.append(contentsOf: ["-m", trimmedModel])
+        if let effectiveModel = config.effectiveModel {
+            args.append(contentsOf: ["-m", effectiveModel])
+        }
+        if let effortValue = config.reasoningEffort.cliValue {
+            args.append(contentsOf: ["--effort", effortValue])
         }
         args.append(prompt)
         return args
@@ -669,8 +1009,8 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
     public static func writeReadOnlyArchiveSnapshot(
         from archiveDirectoryURL: URL,
         to destinationURL: URL,
-        maxFiles: Int = 15,
-        maxTotalChars: Int = 12_000
+        maxFiles: Int = 12,
+        maxTotalChars: Int = 9_000
     ) -> Bool {
         let fileManager = FileManager.default
         guard maxFiles > 0, maxTotalChars > 0,
@@ -693,9 +1033,16 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
             for entry in entries {
                 guard let values = try? entry.resourceValues(forKeys: keys) else { continue }
                 if values.isDirectory == true {
+                    if entry.lastPathComponent == "_debug" {
+                        continue
+                    }
                     collect(in: entry, depth: depth + 1)
                 } else if values.isRegularFile == true,
                           entry.pathExtension.lowercased() == "md" {
+                    let filename = entry.lastPathComponent
+                    if filename.contains("_对话实录") {
+                        continue
+                    }
                     mdFiles.append((url: entry, modified: values.contentModificationDate ?? .distantPast))
                 }
             }
@@ -713,8 +1060,14 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         for item in mdFiles.prefix(maxFiles) {
             guard totalChars < maxTotalChars else { break }
             guard let content = try? String(contentsOf: item.url, encoding: .utf8) else { continue }
-            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            var trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+
+            if let discussionRange = trimmed.range(of: "## 三、主题讨论精要") {
+                trimmed = String(trimmed[..<discussionRange.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+            }
 
             let title = item.url.deletingPathExtension().lastPathComponent
             let remaining = maxTotalChars - totalChars
@@ -772,7 +1125,6 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
                 prompt: "Reply with status ok.",
                 schemaFilePath: schemaURL.path,
                 config: pingConfig,
-                archiveDirectoryURL: nil,
                 timeoutSeconds: 30
             )
         case .codex:
@@ -800,7 +1152,8 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
                 provider: config.provider,
                 exitCode: result.exitCode,
                 stdout: stdoutText,
-                stderr: stderrText
+                stderr: stderrText,
+                timeoutSeconds: 30
             )
         }
 
@@ -888,8 +1241,7 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
 
         let outputFileURL = workdir.appendingPathComponent("output.json")
         var hasArchiveSnapshot = false
-        if config.provider == .codex,
-           config.allowArchiveReadAccess,
+        if config.allowArchiveReadAccess,
            let archiveDirectoryURL {
             let snapshotURL = workdir.appendingPathComponent("archive_context.md")
             hasArchiveSnapshot = Self.writeReadOnlyArchiveSnapshot(
@@ -914,7 +1266,6 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
                 prompt: prompt,
                 schemaFilePath: schemaURL.path,
                 config: config,
-                archiveDirectoryURL: archiveDirectoryURL,
                 timeoutSeconds: clampedTimeout
             )
         case .codex:
@@ -965,7 +1316,8 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
                 provider: config.provider,
                 exitCode: result.exitCode,
                 stdout: stdoutText,
-                stderr: stderrText
+                stderr: stderrText,
+                timeoutSeconds: clampedTimeout
             )
         }
 
@@ -1188,18 +1540,19 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
 
         let archiveBlock: String
         if hasArchiveSnapshot {
-            archiveBlock = "\n- 可选上下文：当前目录下已附带只读的 `archive_context.md`（近期历史纪要摘要副本），可参考其中人名、项目代号与背景（禁止修改任何文件）。"
-        } else if config.provider == .antigravity, config.allowArchiveReadAccess, archiveDirectoryURL != nil {
-            archiveBlock = "\n- 可选上下文：如已通过工作区附加历史纪要目录，可只读查阅其中相关历史纪要以辅助识别人名、项目代号与背景（禁止修改任何文件）。"
+            archiveBlock = "\n- 可选上下文：当前目录下已附带只读的 `archive_context.md`（近期历史纪要摘要索引），可在遇到陌生人名、项目代号或背景疑问时按需查阅（禁止修改任何文件，禁止扫描其他目录）。"
         } else {
             archiveBlock = ""
         }
 
         return """
-        你是专业的中文语音转写校对与会议纪要专家。请阅读当前目录下的 `transcript_indexed.txt`（格式为 `[编号 MM:SS S0] 文本`），一次性完成：
-        1. ASR 高频专有名词/同音误识别纠错（仅输出 `globalReplacements` 全局替换规则，**严禁重抄全文**）。
-        2. 说话人角色识别与声纹归并（`speakerMappings` 必须覆盖全部短编号：\(knownCompactIDs.joined(separator: "、"))）。若多个编号实为同一人，赋予相同的 `canonicalGroup`（如 `G1`）与相同的 `inferredName`；无法 100% 确定时加“（疑似）”。
-        3. 生成结构化会议纪要（`title`、`category`、`summary`、`keyTopics`、`decisions`、`actionItems`、`discussionMarkdown`）。
+        你是专业的中文语音转写校对与会议纪要专家。请按以下高效步骤阅读当前目录下的 `transcript_indexed.txt`（格式为 `[编号 MM:SS S0] 文本`），完成校对与总结：
+        1. **通读全文**：完整阅读当前目录下的 `transcript_indexed.txt`（长文本可分段读取，确保不遗漏中后段细节）。
+        2. **按需轻查**：若遇到陌生人名、项目代号或声纹存疑，可查阅当前目录下的只读 `archive_context.md`（若存在）或局部回查原文；**禁止扫描其他目录，禁止编写或反复运行 Shell/Python 脚本遍历目录或逐词统计频次**。
+        3. **一次性结构化输出**：完成通读与必要核验后，直接按 JSON Schema 输出：
+           - `globalReplacements`：ASR 高频专有名词/同音误识别全局替换规则（**严禁重抄全文**）。
+           - `speakerMappings`：必须覆盖全部短编号（\(knownCompactIDs.joined(separator: "、"))）。若多个编号实为同一人，赋予相同的 `canonicalGroup`（如 `G1`）与相同的 `inferredName`；无法 100% 确定时加“（疑似）”。
+           - 结构化会议纪要：`title`、`category`、`summary`、`keyTopics`、`decisions`、`actionItems`、`discussionMarkdown`。
 
         录音信息：
         - 原始标题：\(context.sourceTitle ?? "无")
@@ -1213,7 +1566,7 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         \(summaryPrompt)
 
         约束规则：
-        - 严格按 JSON Schema 输出所有必需字段；`actionItems` 中未提及的 `owner` / `due` 填空字符串 `""`。
+        - 严格按 JSON Schema 输出所有必需字段；在当前 JSON Schema 下，`actionItems` 的 `owner` / `due` 必须为字符串，未提及统一填空字符串 `""`（覆盖上方要求中的 `null` 说明）。
         - 严禁虚构原文不存在的事实、数字、承诺或姓名；时间戳必须对应原文。\(archiveBlock)
         """
     }
@@ -1393,6 +1746,22 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
 }
 
 // MARK: - Wire Models
+
+private struct CodexDebugModelsPayload: Decodable {
+    let models: [CodexDebugModelEntry]
+}
+
+private struct CodexDebugModelEntry: Decodable {
+    let slug: String
+    let display_name: String?
+    let visibility: String?
+    let default_reasoning_level: String?
+    let supported_reasoning_levels: [CodexDebugReasoningLevel]?
+}
+
+private struct CodexDebugReasoningLevel: Decodable {
+    let effort: String?
+}
 
 private struct AntigravityEnvelope: Decodable {
     let status: String?

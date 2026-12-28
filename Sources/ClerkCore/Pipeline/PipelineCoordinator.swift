@@ -690,6 +690,15 @@ public actor PipelineCoordinator {
             if isCancelled(id) {
                 await finalizeCancelled(job: job, title: displayTitle)
             } else {
+                if let stagingDebugDirectoryURL,
+                   fileManager.fileExists(atPath: stagingDebugDirectoryURL.path),
+                   let entries = try? fileManager.contentsOfDirectory(atPath: stagingDebugDirectoryURL.path),
+                   !entries.isEmpty {
+                    let failedDebugURL = archiveRoot
+                        .appendingPathComponent("_debug", isDirectory: true)
+                        .appendingPathComponent("\(id)-\(runID)-failed", isDirectory: true)
+                    Self.moveOrMergeWorkspace(from: stagingDebugDirectoryURL, to: failedDebugURL)
+                }
                 try? await markFailed(recordID: id, title: displayTitle, stage: currentStage, error: error)
             }
         }
