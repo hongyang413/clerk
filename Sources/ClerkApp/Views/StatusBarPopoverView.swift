@@ -51,7 +51,7 @@ struct StatusBarPopoverView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
         }
-        .frame(width: 300)
+        .frame(width: ClerkDesign.Window.statusPopoverWidth)
     }
 
     private var statusHeader: some View {
@@ -118,7 +118,7 @@ struct StatusBarPopoverView: View {
                 Task { await viewModel.togglePauseWatching() }
             } label: {
                 Label(
-                    viewModel.isPaused ? "恢复监听" : "暂停监听",
+                    viewModel.isPaused ? "恢复同步" : "暂停同步",
                     systemImage: viewModel.isPaused ? "play.fill" : "pause.fill"
                 )
                 .frame(maxWidth: .infinity)
@@ -184,12 +184,13 @@ struct StatusBarPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(ClerkDesign.Typography.statusPopoverTitle)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
                         Text(RecordingDisplay.formatDate(record.recordedAt))
+                            .monospacedDigit()
                         Text("·")
                         if RecordingDisplay.isInProgress(record.status) {
                             Text(RecordingDisplay.stageLabel(for: record.status))
@@ -199,9 +200,10 @@ struct StatusBarPopoverView: View {
                                 .foregroundStyle(.red)
                         } else {
                             Text(RecordingDisplay.formatDuration(record.durationSeconds))
+                                .monospacedDigit()
                         }
                     }
-                    .font(.caption2)
+                    .font(ClerkDesign.Typography.statusPopoverMeta)
                     .foregroundStyle(.secondary)
                 }
 

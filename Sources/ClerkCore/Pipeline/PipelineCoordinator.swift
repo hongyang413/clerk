@@ -27,6 +27,7 @@ public actor PipelineCoordinator {
         let preRunStatus: RecordingStatus
         let preRunErrorStage: String?
         let preRunErrorMessage: String?
+        let targetPushProviders: Set<PushProvider>?
     }
 
     private let stateStore: SQLiteStateStore
@@ -173,7 +174,8 @@ public actor PipelineCoordinator {
             mode: .resume,
             preRunStatus: .discovered,
             preRunErrorStage: nil,
-            preRunErrorMessage: nil
+            preRunErrorMessage: nil,
+            targetPushProviders: nil
         ))
         return try await stateStore.recording(id: record.id)
     }
@@ -182,7 +184,11 @@ public actor PipelineCoordinator {
         try await requeue(recordingID: recordingID, mode: forceFresh ? .fullFresh : .resume)
     }
 
-    public func requeue(recordingID: String, mode: RequeueMode) async throws {
+    public func requeue(
+        recordingID: String,
+        mode: RequeueMode,
+        targetPushProviders: Set<PushProvider>? = nil
+    ) async throws {
         guard let existing = try await stateStore.recording(id: recordingID) else {
             throw PipelineError.artifactNotFound(recordingID)
         }
@@ -209,7 +215,8 @@ public actor PipelineCoordinator {
             mode: mode,
             preRunStatus: preRunStatus,
             preRunErrorStage: preRunErrorStage,
-            preRunErrorMessage: preRunErrorMessage
+            preRunErrorMessage: preRunErrorMessage,
+            targetPushProviders: targetPushProviders
         ))
     }
 
@@ -217,8 +224,8 @@ public actor PipelineCoordinator {
         try await requeue(recordingID: recordingID, mode: .resummarize)
     }
 
-    public func repush(recordingID: String) async throws {
-        try await requeue(recordingID: recordingID, mode: .pushOnly)
+    public func repush(recordingID: String, providers: Set<PushProvider>? = nil) async throws {
+        try await requeue(recordingID: recordingID, mode: .pushOnly, targetPushProviders: providers)
     }
 
     @discardableResult
@@ -261,7 +268,8 @@ public actor PipelineCoordinator {
                 mode: .resume,
                 preRunStatus: .failed,
                 preRunErrorStage: nil,
-                preRunErrorMessage: nil
+                preRunErrorMessage: nil,
+                targetPushProviders: nil
             ))
         }
     }
@@ -386,6 +394,30 @@ public actor PipelineCoordinator {
                     ))
                 }
 
+                let targetProviders = job.targetPushProviders
+                let onlyArchiveIDs: Set<String>?
+                let onlyNotifierIDs: Set<String>?
+                if let targetProviders {
+                    var archiveIDs: Set<String> = []
+                    var notifierIDs: Set<String> = []
+                    if targetProviders.contains(.feishu) {
+                        archiveIDs.insert("feishu_doc")
+                        notifierIDs.insert("feishu_bot_card")
+                    }
+                    if targetProviders.contains(.localDirectory) {
+                        archiveIDs.insert(LocalDirectoryArchive.channelID)
+                    }
+                    onlyArchiveIDs = archiveIDs
+                    onlyNotifierIDs = notifierIDs
+
+                    if targetProviders == [.localDirectory] && !artifact.hasAISummary {
+                        throw IntegrationError.invalidConfiguration("该录音暂无 AI 会议总结，请先完成 AI 总结后再导出到本地目录")
+                    }
+                } else {
+                    onlyArchiveIDs = nil
+                    onlyNotifierIDs = nil
+                }
+
                 currentStage = .archiving
                 activeStage = .archiving
                 try await transition(recordID: id, title: artifact.title, to: .archiving, progress: 0.85)
@@ -395,19 +427,27 @@ public actor PipelineCoordinator {
                     previousLocalMarkdownPath: record.localMarkdownPath,
                     currentWorkspaceDirectoryURL: nil,
                     forceAll: true,
-                    excludeChannelIDs: ["local_markdown"]
+                    onlyChannelIDs: onlyArchiveIDs,
+                    excludeChannelIDs: ["local_markdown"],
+                    skipLocalDirWhenNoAISummary: targetProviders != [.localDirectory]
                 )
                 archiveRecords.append(contentsOf: remoteArchives)
 
-                currentStage = .notifying
-                activeStage = .notifying
-                try await transition(recordID: id, title: artifact.title, to: .notifying, progress: 0.92)
-                let notifyFailure = await runNotifiers(
-                    recordingID: id,
-                    artifact: artifact,
-                    archives: archiveRecords,
-                    forceAll: true
-                )
+                let notifyFailure: Error?
+                if let onlyNotifierIDs, onlyNotifierIDs.isEmpty {
+                    notifyFailure = nil
+                } else {
+                    currentStage = .notifying
+                    activeStage = .notifying
+                    try await transition(recordID: id, title: artifact.title, to: .notifying, progress: 0.92)
+                    notifyFailure = await runNotifiers(
+                        recordingID: id,
+                        artifact: artifact,
+                        archives: archiveRecords,
+                        forceAll: true,
+                        onlyChannelIDs: onlyNotifierIDs
+                    )
+                }
 
                 if let archiveFailure {
                     try await markFailed(recordID: id, title: artifact.title, stage: .archiving, error: archiveFailure)
@@ -418,12 +458,18 @@ public actor PipelineCoordinator {
                     return
                 }
 
+                let notice: PipelineNoticeKind
+                if let targetProviders {
+                    notice = .repushedProviders(PushProvider.allCases.filter { targetProviders.contains($0) })
+                } else {
+                    notice = .repushed
+                }
                 try await transition(
                     recordID: id,
                     title: artifact.title,
                     to: .done,
                     progress: 1.0,
-                    notice: .repushed
+                    notice: notice
                 )
                 return
             }
@@ -742,7 +788,8 @@ public actor PipelineCoordinator {
                 title: title,
                 status: .failed,
                 stageProgress: 0,
-                message: job.preRunErrorMessage
+                message: job.preRunErrorMessage,
+                failedStage: job.preRunErrorStage.flatMap(RecordingStatus.init(rawValue:))
             ))
         } else {
             try? await stateStore.updateStatus(
@@ -767,7 +814,8 @@ public actor PipelineCoordinator {
         currentWorkspaceDirectoryURL: URL?,
         forceAll: Bool = false,
         onlyChannelIDs: Set<String>? = nil,
-        excludeChannelIDs: Set<String> = []
+        excludeChannelIDs: Set<String> = [],
+        skipLocalDirWhenNoAISummary: Bool = true
     ) async -> (records: [ArchiveRecord], firstError: Error?) {
         let existingDeliveries = (try? await stateStore.deliveries(forRecordingID: recordingID)) ?? []
         var archiveRecords: [ArchiveRecord] = []
@@ -778,6 +826,11 @@ public actor PipelineCoordinator {
                 continue
             }
             if excludeChannelIDs.contains(target.id) {
+                continue
+            }
+            if skipLocalDirWhenNoAISummary,
+               target.id == LocalDirectoryArchive.channelID,
+               !artifact.hasAISummary {
                 continue
             }
             if !forceAll,
@@ -841,12 +894,16 @@ public actor PipelineCoordinator {
         recordingID: String,
         artifact: MeetingArtifact,
         archives: [ArchiveRecord],
-        forceAll: Bool = false
+        forceAll: Bool = false,
+        onlyChannelIDs: Set<String>? = nil
     ) async -> Error? {
         let existingDeliveries = (try? await stateStore.deliveries(forRecordingID: recordingID)) ?? []
         var firstError: Error?
 
         for notifier in notifiers {
+            if let onlyChannelIDs, !onlyChannelIDs.contains(notifier.id) {
+                continue
+            }
             if !forceAll,
                existingDeliveries.contains(where: {
                    $0.channelType == .notifier && $0.channelID == notifier.id && $0.status == .success
@@ -921,7 +978,8 @@ public actor PipelineCoordinator {
             title: title,
             status: .failed,
             stageProgress: 0,
-            message: message
+            message: message,
+            failedStage: stage
         ))
     }
 

@@ -57,6 +57,7 @@ public enum FeishuReceiveIDType: String, Codable, Sendable, CaseIterable {
 }
 
 public enum PushProvider: String, Codable, Sendable, CaseIterable, Identifiable {
+    case localDirectory = "local_directory"
     case feishu = "feishu"
 
     public var id: String { rawValue }
@@ -65,7 +66,34 @@ public enum PushProvider: String, Codable, Sendable, CaseIterable, Identifiable 
         switch self {
         case .feishu:
             return "飞书"
+        case .localDirectory:
+            return "本地目录"
         }
+    }
+}
+
+public struct LocalDirectoryPushConfig: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var directoryPath: String
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case directoryPath
+    }
+
+    public init(
+        enabled: Bool = false,
+        directoryPath: String = ""
+    ) {
+        self.enabled = enabled
+        self.directoryPath = directoryPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = LocalDirectoryPushConfig()
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? defaults.enabled
+        self.directoryPath = try container.decodeIfPresent(String.self, forKey: .directoryPath) ?? defaults.directoryPath
     }
 }
 
@@ -694,6 +722,7 @@ public struct FeishuConfig: Codable, Sendable, Equatable {
 public struct ClerkConfig: Codable, Sendable, Equatable {
     public var ai: AIConfig
     public var feishu: FeishuConfig
+    public var localDirectoryPush: LocalDirectoryPushConfig
     public var activePushProvider: PushProvider?
     public var localArchiveDirectory: String
     public var powerMode: PowerMode
@@ -717,6 +746,7 @@ public struct ClerkConfig: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case ai
         case feishu
+        case localDirectoryPush
         case activePushProvider
         case localArchiveDirectory
         case powerMode
@@ -741,6 +771,7 @@ public struct ClerkConfig: Codable, Sendable, Equatable {
     public init(
         ai: AIConfig = AIConfig(),
         feishu: FeishuConfig = FeishuConfig(),
+        localDirectoryPush: LocalDirectoryPushConfig = LocalDirectoryPushConfig(),
         activePushProvider: PushProvider? = nil,
         localArchiveDirectory: String = ClerkPaths.defaultArchiveDirectory.path,
         powerMode: PowerMode = .powerSavingWakeRescan,
@@ -763,13 +794,23 @@ public struct ClerkConfig: Codable, Sendable, Equatable {
     ) {
         self.ai = ai
         var normalizedFeishu = feishu
+        var normalizedLocalDir = localDirectoryPush
         if let activePushProvider {
-            self.activePushProvider = activePushProvider
-            normalizedFeishu.enabled = (activePushProvider == .feishu)
-        } else {
-            self.activePushProvider = normalizedFeishu.enabled ? .feishu : nil
+            switch activePushProvider {
+            case .feishu:
+                normalizedFeishu.enabled = true
+            case .localDirectory:
+                normalizedLocalDir.enabled = true
+            }
         }
         self.feishu = normalizedFeishu
+        self.localDirectoryPush = normalizedLocalDir
+        self.activePushProvider = PushProvider.allCases.first { provider in
+            switch provider {
+            case .feishu: return normalizedFeishu.enabled
+            case .localDirectory: return normalizedLocalDir.enabled
+            }
+        }
         self.localArchiveDirectory = localArchiveDirectory
         self.powerMode = powerMode
         self.workerMemoryMode = workerMemoryMode
@@ -795,14 +836,25 @@ public struct ClerkConfig: Codable, Sendable, Equatable {
         let defaults = ClerkConfig()
         self.ai = try container.decodeIfPresent(AIConfig.self, forKey: .ai) ?? defaults.ai
         var decodedFeishu = try container.decodeIfPresent(FeishuConfig.self, forKey: .feishu) ?? defaults.feishu
-        if container.contains(.activePushProvider) {
+        var decodedLocalDir = try container.decodeIfPresent(LocalDirectoryPushConfig.self, forKey: .localDirectoryPush) ?? defaults.localDirectoryPush
+        let hasLocalDirectoryConfig = container.contains(.localDirectoryPush)
+
+        if hasLocalDirectoryConfig {
+            // Modern multi-channel format: trust each channel's own `enabled` flag independently.
+        } else if container.contains(.activePushProvider) {
+            // Legacy v1.0.5 single-provider format migration.
             let decodedProvider = try container.decodeIfPresent(PushProvider.self, forKey: .activePushProvider)
-            self.activePushProvider = decodedProvider
             decodedFeishu.enabled = (decodedProvider == .feishu)
-        } else {
-            self.activePushProvider = decodedFeishu.enabled ? .feishu : nil
+            decodedLocalDir.enabled = false
         }
         self.feishu = decodedFeishu
+        self.localDirectoryPush = decodedLocalDir
+        self.activePushProvider = PushProvider.allCases.first { provider in
+            switch provider {
+            case .feishu: return decodedFeishu.enabled
+            case .localDirectory: return decodedLocalDir.enabled
+            }
+        }
         self.localArchiveDirectory = try container.decodeIfPresent(String.self, forKey: .localArchiveDirectory) ?? defaults.localArchiveDirectory
         self.powerMode = try container.decodeIfPresent(PowerMode.self, forKey: .powerMode) ?? defaults.powerMode
         self.workerMemoryMode = try container.decodeIfPresent(WorkerMemoryMode.self, forKey: .workerMemoryMode) ?? defaults.workerMemoryMode
@@ -823,17 +875,27 @@ public struct ClerkConfig: Codable, Sendable, Equatable {
         self.debugModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .debugModeEnabled) ?? defaults.debugModeEnabled
     }
 
+    public var enabledPushProviders: [PushProvider] {
+        PushProvider.allCases.filter { isPushProviderEnabled($0) }
+    }
+
     public func isPushProviderEnabled(_ provider: PushProvider) -> Bool {
-        activePushProvider == provider
+        switch provider {
+        case .feishu:
+            return feishu.enabled
+        case .localDirectory:
+            return localDirectoryPush.enabled
+        }
     }
 
     public mutating func setPushProvider(_ provider: PushProvider, enabled: Bool) {
-        if enabled {
-            activePushProvider = provider
-        } else if activePushProvider == provider {
-            activePushProvider = nil
+        switch provider {
+        case .feishu:
+            feishu.enabled = enabled
+        case .localDirectory:
+            localDirectoryPush.enabled = enabled
         }
-        feishu.enabled = (activePushProvider == .feishu)
+        activePushProvider = enabledPushProviders.first
     }
 
     public var effectiveWorkerSocketPath: String {

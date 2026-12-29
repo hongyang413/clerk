@@ -26,7 +26,7 @@ struct MainWorkspaceView: View {
                 sidebarNavButton(for: .recordings)
 
                 Text("设置")
-                    .font(.caption.weight(.semibold))
+                    .font(ClerkDesign.Typography.helperTextMedium)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
                     .padding(.top, 14)
@@ -44,7 +44,12 @@ struct MainWorkspaceView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 10)
         }
-        .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 250)
+        .navigationSplitViewColumnWidth(
+            min: ClerkDesign.Window.sidebarMin,
+            ideal: ClerkDesign.Window.sidebarIdeal,
+            max: ClerkDesign.Window.sidebarMax
+        )
+        .background(ClerkDesign.Surface.sidebarBackground(for: colorScheme).ignoresSafeArea())
         .safeAreaInset(edge: .bottom, spacing: 0) {
             sidebarStatusCard
         }
@@ -66,7 +71,7 @@ struct MainWorkspaceView: View {
                     .frame(width: 18)
 
                 Text(section.title)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .font(isSelected ? ClerkDesign.Typography.sidebarItemSelected : ClerkDesign.Typography.sidebarItem)
                     .foregroundStyle(Color.primary)
                     .lineLimit(1)
 
@@ -103,19 +108,23 @@ struct MainWorkspaceView: View {
     }
 
     private var sidebarStatusCard: some View {
-        VStack(spacing: 0) {
-            Divider()
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(ClerkDesign.Surface.splitDivider(for: colorScheme))
+                .frame(height: 0.75)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
 
-            VStack(alignment: .leading, spacing: 8) {
-                VStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(spacing: 3) {
                     HStack(spacing: 6) {
                         Circle()
                             .fill(statusColor)
                             .frame(width: 7, height: 7)
                             .frame(width: 13)
 
-                        Text("录音监听")
-                            .font(.system(size: 12, weight: .medium))
+                        Text("语音备忘录")
+                            .font(ClerkDesign.Typography.sidebarStatusLabel)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
 
@@ -123,8 +132,8 @@ struct MainWorkspaceView: View {
 
                         statusPill(title: listeningStatusBadgeTitle, color: statusColor)
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
                     .help(listeningStatusHelp)
 
                     Button {
@@ -136,8 +145,8 @@ struct MainWorkspaceView: View {
                                 .foregroundStyle(aiStatusColor)
                                 .frame(width: 13)
 
-                            Text("AI 总结")
-                                .font(.system(size: 12, weight: .medium))
+                            Text("AI 纪要")
+                                .font(ClerkDesign.Typography.sidebarStatusLabel)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
 
@@ -159,7 +168,7 @@ struct MainWorkspaceView: View {
                                 .frame(width: 13)
 
                             Text("推送配置")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(ClerkDesign.Typography.sidebarStatusLabel)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
 
@@ -172,14 +181,11 @@ struct MainWorkspaceView: View {
                     .help(pushStatusHelp)
                 }
 
-                Divider()
-                    .opacity(0.6)
-
                 Button {
                     Task { await viewModel.togglePauseWatching() }
                 } label: {
                     Label(
-                        viewModel.isPaused ? "恢复监听" : "暂停监听",
+                        viewModel.isPaused ? "恢复同步" : "暂停同步",
                         systemImage: viewModel.isPaused ? "play.fill" : "pause.fill"
                     )
                     .frame(maxWidth: .infinity)
@@ -188,38 +194,24 @@ struct MainWorkspaceView: View {
                 .controlSize(.small)
                 .disabled(!viewModel.hasFullDiskAccess)
             }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.primary.opacity(0.035))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(
-                        Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08),
-                        lineWidth: 0.75
-                    )
-            )
             .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
+            .padding(.bottom, 12)
         }
-        .background(.ultraThinMaterial)
     }
 
     private func statusPill(title: String, color: Color) -> some View {
         Text(title)
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(ClerkDesign.Typography.sidebarStatusPill)
             .lineLimit(1)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2.5)
             .background(color.opacity(colorScheme == .dark ? 0.22 : 0.14), in: Capsule())
             .foregroundStyle(color)
     }
 
     private var listeningStatusBadgeTitle: String {
-        switch viewModel.appStatus {
-        case .idle: return "监听中"
+        switch viewModel.voiceMemosSyncStatus {
+        case .idle: return "自动同步"
         case .paused: return "已暂停"
         case .processing: return "处理中"
         case .permissionRequired: return "需授权"
@@ -228,9 +220,9 @@ struct MainWorkspaceView: View {
     }
 
     private var listeningStatusHelp: String {
-        switch viewModel.appStatus {
-        case .idle: return "正在监听 Apple 语音备忘录同步目录"
-        case .paused: return "自动监听已暂停，点击下方「恢复监听」重新开启"
+        switch viewModel.voiceMemosSyncStatus {
+        case .idle: return "正在自动发现 Apple 语音备忘录的新录音"
+        case .paused: return "语音备忘录自动同步已暂停，点击下方「恢复同步」重新开启"
         case .processing: return "正在转写或整理新录音"
         case .permissionRequired: return "需要完全磁盘访问权限才能读取语音备忘录"
         case let .error(message): return message
@@ -238,6 +230,9 @@ struct MainWorkspaceView: View {
     }
 
     private var aiStatusBadgeTitle: String {
+        if let aiErr = viewModel.aiRuntimeError, !aiErr.isEmpty {
+            return "异常"
+        }
         if viewModel.isAISummaryEnabled {
             return "已开启"
         }
@@ -248,6 +243,9 @@ struct MainWorkspaceView: View {
     }
 
     private var aiStatusColor: Color {
+        if let aiErr = viewModel.aiRuntimeError, !aiErr.isEmpty {
+            return .red
+        }
         if viewModel.isAISummaryEnabled {
             return .green
         }
@@ -258,52 +256,102 @@ struct MainWorkspaceView: View {
     }
 
     private var aiStatusHelp: String {
+        if let aiErr = viewModel.aiRuntimeError, !aiErr.isEmpty {
+            return "\(aiErr)（点击前往 AI 纪要配置）"
+        }
         if viewModel.isAISummaryEnabled {
-            return "\(viewModel.activeAIStatusDescription)（点击前往 AI 总结配置）"
+            return "\(viewModel.activeAIStatusDescription)（点击前往 AI 纪要配置）"
         }
         if viewModel.isAIConnectionVerified && viewModel.config.localOnlyMode {
-            return "AI 总结已关闭，点击前往开启"
+            return "AI 纪要已关闭，点击前往开启"
         }
         return "尚未完成 AI 模型配置，点击前往配置"
     }
 
-    private var isActivePushConfigured: Bool {
-        guard viewModel.config.activePushProvider == .feishu else { return false }
-        return !viewModel.config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !viewModel.feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var enabledPushProviders: [PushProvider] {
+        viewModel.config.enabledPushProviders
+    }
+
+    private var unconfiguredEnabledPushProviders: [PushProvider] {
+        enabledPushProviders.filter { !viewModel.isPushProviderConfigured($0) }
     }
 
     private var pushStatusBadgeTitle: String {
-        if let provider = viewModel.config.activePushProvider {
-            return isActivePushConfigured ? provider.displayName : "待配置"
+        if let pushErr = viewModel.pushRuntimeError, !pushErr.isEmpty {
+            return "异常"
         }
-        return "未开启"
+        let enabled = enabledPushProviders
+        guard !enabled.isEmpty else { return "未开启" }
+        if !unconfiguredEnabledPushProviders.isEmpty {
+            return "待配置"
+        }
+        if enabled.count == 1, let sole = enabled.first {
+            return sole.displayName
+        }
+        return "已开启 \(enabled.count) 项"
     }
 
     private var pushStatusColor: Color {
-        if viewModel.config.activePushProvider != nil {
-            return isActivePushConfigured ? .green : .orange
+        if let pushErr = viewModel.pushRuntimeError, !pushErr.isEmpty {
+            return .red
         }
-        return .secondary
+        guard !enabledPushProviders.isEmpty else { return .secondary }
+        return unconfiguredEnabledPushProviders.isEmpty ? .green : .orange
     }
 
     private var pushStatusHelp: String {
-        if let provider = viewModel.config.activePushProvider {
-            if isActivePushConfigured {
-                return "\(provider.displayName)推送已开启，点击前往推送配置"
-            }
-            return "已启用\(provider.displayName)推送，但凭证尚未填写完整，点击前往配置"
+        if let pushErr = viewModel.pushRuntimeError, !pushErr.isEmpty {
+            return "\(pushErr)（点击前往推送配置）"
         }
-        return "尚未开启外部推送，点击前往配置"
+        let enabled = enabledPushProviders
+        guard !enabled.isEmpty else {
+            return "尚未开启外部推送，点击前往配置"
+        }
+        let missing = unconfiguredEnabledPushProviders
+        if !missing.isEmpty {
+            let names = missing.map(\.displayName).joined(separator: "、")
+            return "\(names)尚未完成配置，点击前往推送配置"
+        }
+        let names = enabled.map(\.displayName).joined(separator: "、")
+        return "已开启推送渠道：\(names)（点击前往推送配置）"
     }
 
     private var statusColor: Color {
-        switch viewModel.appStatus {
+        switch viewModel.voiceMemosSyncStatus {
         case .idle: return .green
         case .paused: return .secondary
         case .processing: return .accentColor
         case .permissionRequired: return .orange
         case .error: return .red
+        }
+    }
+
+    private var windowTitleLabel: some View {
+        HStack(spacing: 6) {
+            Text("Clerk")
+                .font(ClerkDesign.Typography.windowTitlePrefix)
+                .foregroundStyle(.secondary)
+            Text("·")
+                .font(ClerkDesign.Typography.windowTitle)
+                .foregroundStyle(.tertiary)
+            Text(viewModel.selectedSection.title)
+                .font(ClerkDesign.Typography.windowTitle)
+                .foregroundStyle(.primary)
+        }
+        .lineLimit(1)
+    }
+
+    @ToolbarContentBuilder
+    private var principalTitleToolbarItem: some ToolbarContent {
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .principal) {
+                windowTitleLabel
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .principal) {
+                windowTitleLabel
+            }
         }
     }
 
@@ -330,13 +378,21 @@ struct MainWorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationTitle(viewModel.selectedSection.title)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(ClerkDesign.Surface.splitDivider(for: colorScheme))
+                .frame(width: 1)
+                .ignoresSafeArea()
+        }
+        .navigationTitle("")
         .toolbar {
+            principalTitleToolbarItem
+
             if viewModel.selectedSection != .recordings,
                case let .failed(reason) = viewModel.saveStatus {
                 ToolbarItem(placement: .automatic) {
                     Label("保存失败: \(reason)", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(.red)
                 }
             }
@@ -384,8 +440,8 @@ private struct SidebarStatusLinkButtonBody: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         configuration.label
-            .padding(.horizontal, 4)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
             .background(
                 shape.fill(
                     configuration.isPressed

@@ -427,7 +427,7 @@ struct OnboardingView: View {
                 }
 
                 Toggle(
-                    "启用 AI 总结",
+                    "启用 AI 纪要",
                     isOn: Binding(
                         get: { viewModel.isAISummaryEnabled },
                         set: { isEnabled in
@@ -441,9 +441,9 @@ struct OnboardingView: View {
                 Text(
                     viewModel.isAIConnectionVerified
                         ? (viewModel.isAISummaryEnabled
-                            ? "已启用 AI 总结；如只需本地转写可手动关闭。"
-                            : "已关闭 AI 总结，当前仅本地转写。")
-                        : "填写完整信息并点击「测试连接」验证通过后，将自动解锁并默认开启 AI 总结。"
+                            ? "已启用 AI 纪要；如只需本地转写可手动关闭。"
+                            : "已关闭 AI 纪要，当前仅本地转写。")
+                        : "填写完整信息并点击「测试连接」验证通过后，将自动解锁并默认开启 AI 纪要。"
                 )
                 .font(.caption2)
                 .foregroundStyle(.secondary)

@@ -287,13 +287,18 @@ public actor VoiceMemosSource: AudioSource {
         self.onScanReport = handler
     }
 
-    public func startWatching(onEvent: @escaping @Sendable (AudioSourceEvent) -> Void) async throws {
+    @discardableResult
+    public func startWatchingWithInitialReport(
+        onEvent: @escaping @Sendable (AudioSourceEvent) -> Void
+    ) async throws -> VoiceMemosScanReport? {
         await stopWatching()
         self.onEvent = onEvent
         self.isWatching = true
 
+        var initialReport: VoiceMemosScanReport?
         if FileManager.default.fileExists(atPath: recordingsDirectory.path) {
             let report = try await scanSnapshotWithReport()
+            initialReport = report
             self.knownByPath = Dictionary(uniqueKeysWithValues: report.discovered.map { ($0.fileURL.path, $0) })
             onScanReport?(report)
             startDirectoryMonitor()
@@ -309,6 +314,11 @@ public actor VoiceMemosSource: AudioSource {
                 try? await self?.rescan()
             }
         }
+        return initialReport
+    }
+
+    public func startWatching(onEvent: @escaping @Sendable (AudioSourceEvent) -> Void) async throws {
+        _ = try await startWatchingWithInitialReport(onEvent: onEvent)
     }
 
     public func stopWatching() async {

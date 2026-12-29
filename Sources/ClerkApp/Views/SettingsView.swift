@@ -41,7 +41,7 @@ struct GeneralSettingsView: View {
 
             Section("本地归档") {
                 HStack {
-                    TextField("本地 Markdown 归档目录", text: $viewModel.config.localArchiveDirectory)
+                    TextField("本地归档目录", text: $viewModel.config.localArchiveDirectory)
                         .focused($focusedField, equals: .archiveDirectory)
                         .onSubmit {
                             viewModel.autoSaveNow()
@@ -55,6 +55,11 @@ struct GeneralSettingsView: View {
                     }
                     .buttonStyle(.clerkSecondary)
                 }
+
+                Text("存放每条录音生成的完整工作目录，包括会议纪要、对话实录、原始音频副本与调试日志（默认 ~/Documents/Clerk）。应用配置、数据库与本地模型仍保存在系统 Application Support 目录；修改后仅对后续新处理或重新处理的录音生效，不会自动移动已有文件。若只需将纯净的会议纪要（标准 Markdown）导出到外部笔记库，请前往「推送配置」开启「本地目录」。")
+                    .font(ClerkDesign.Typography.helperText)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("调试模式（Debug）") {
@@ -68,14 +73,6 @@ struct GeneralSettingsView: View {
                 .onChange(of: viewModel.config.debugModeEnabled) { _, _ in
                     viewModel.autoSaveNow()
                 }
-
-                HStack {
-                    Spacer()
-                    Button("打开归档根目录") {
-                        viewModel.openArchiveDirectory()
-                    }
-                    .buttonStyle(.clerkSecondary)
-                }
             }
 
             Section("诊断日志") {
@@ -85,21 +82,21 @@ struct GeneralSettingsView: View {
                             .font(.subheadline)
                         Spacer()
                         Text(RecordingDisplay.formatDate(report.scannedAt))
-                            .font(.caption)
+                            .font(ClerkDesign.Typography.helperText)
                             .foregroundStyle(.secondary)
                     }
                     Text("本地音频 \(report.activeDiscoveredCount) 条 · 数据库记录 \(report.activeDatabaseRecords)/\(report.totalDatabaseRecords) 条 · 待下载 \(report.cloudPending.count) 条 · 跳过 \(report.skippedEntries.count) 项")
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(.secondary)
                 } else {
                     Text("尚无本次运行的扫描统计，点击「我的录音」右上角刷新即可生成。")
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(.secondary)
                 }
 
                 HStack {
                     Text("导出的诊断报告会自动脱敏 API Key、App Secret 与会议原文。")
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("查看扫描日志") {
@@ -137,16 +134,16 @@ struct GeneralSettingsView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 52, height: 52)
                     VStack(alignment: .leading, spacing: 3) {
-                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5"
+                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.6"
                         Text("Clerk")
                             .font(.headline)
                         Text("v\(appVersion) · Pure Swift · Native macOS 14+")
-                            .font(.caption)
+                            .font(ClerkDesign.Typography.helperText)
                             .foregroundStyle(.secondary)
                     }
                 }
                 Text("未签名分发提示：若首次打开提示“已损坏或无法验证开发者”，请在终端执行：xattr -cr /Applications/Clerk.app")
-                    .font(.caption)
+                    .font(ClerkDesign.Typography.helperText)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
@@ -158,7 +155,7 @@ struct GeneralSettingsView: View {
                     Text("• Argmax SpeakerKit — MIT License；SpeakerKit CoreML 模型 — CC BY 4.0")
                     Text("• Qwen3-ASR / Qwen3-ForcedAligner — Apache 2.0 License")
                 }
-                .font(.caption)
+                .font(ClerkDesign.Typography.helperText)
                 .foregroundStyle(.secondary)
             }
         }
@@ -399,7 +396,7 @@ struct ModelsAudioSettingsView: View {
     }
 }
 
-// MARK: - 3. AI 总结
+// MARK: - 3. AI 纪要
 
 struct RemoteAISettingsView: View {
     @Bindable var viewModel: AppViewModel
@@ -458,8 +455,15 @@ struct RemoteAISettingsView: View {
             hasLoadedGlossary = true
         }
         .task {
-            if viewModel.localAgentDetectedPath == nil {
+            guard viewModel.config.ai.executionMode == .localAgent else { return }
+            let needsCatalog = viewModel.localAgentModelCatalog?.provider != viewModel.config.ai.localAgent.provider
+            if (viewModel.localAgentDetectedPath == nil || viewModel.localAgentDetectedVersion == nil)
+                && !viewModel.isDetectingLocalAgent {
                 await viewModel.refreshLocalAgentDetection()
+            } else if viewModel.localAgentDetectedPath != nil
+                && needsCatalog
+                && !viewModel.isLoadingLocalAgentModels {
+                await viewModel.refreshLocalAgentModels()
             }
         }
         .onChange(of: viewModel.config.ai.domainGlossary) { _, newValue in
@@ -481,11 +485,11 @@ struct RemoteAISettingsView: View {
     }
 
     private var aiModeAndConfigSection: some View {
-        Section("AI 总结方式与配置") {
+        Section("AI 纪要方式与配置") {
             HStack {
                 ClerkLabelWithTip(
-                    title: "AI 总结方式",
-                    summary: "选择由云端模型 API 还是本机已安装的本地 Agent 生成会议总结。",
+                    title: "AI 纪要方式",
+                    summary: "选择由云端模型 API 还是本机已安装的本地 Agent 生成会议纪要。",
                     detail: "• 云端模型 API：直连模型接口，速度快、按量计费。\n• 本地 Agent：复用本机已登录的 Agent 工具，无需单独配置 API Key。"
                 )
                 Spacer()
@@ -505,15 +509,15 @@ struct RemoteAISettingsView: View {
             Toggle(isOn: aiSummaryEnabledBinding) {
                 if viewModel.config.ai.executionMode == .localAgent {
                     ClerkLabelWithTip(
-                        title: "启用 AI 总结",
-                        summary: "转写完成后调用本机 Agent 进行纠错、说话人归并并生成结构化会议总结。",
+                        title: "启用 AI 纪要",
+                        summary: "转写完成后调用本机 Agent 进行纠错、说话人归并并生成结构化会议纪要。",
                         detail: "关闭后仅在本地完成转写并保存对话原文，不会调用本地 Agent。",
                         caution: "每次总结会消耗对应 Agent 账号的订阅额度。"
                     )
                 } else {
                     ClerkLabelWithTip(
-                        title: "启用 AI 总结",
-                        summary: "转写完成后调用当前 AI 模型进行纠错、说话人归并并生成结构化会议总结。",
+                        title: "启用 AI 纪要",
+                        summary: "转写完成后调用当前 AI 模型进行纠错、说话人归并并生成结构化会议纪要。",
                         detail: "关闭后仅在本地完成转写并保存对话原文，不会向远端发送任何文本。"
                     )
                 }
@@ -522,8 +526,8 @@ struct RemoteAISettingsView: View {
 
             if !viewModel.isAIConnectionVerified {
                 let bannerMessage = viewModel.config.ai.executionMode == .localAgent
-                    ? "请确认本地 Agent 已安装并点击「测试连接」，验证通过后即可开启 AI 总结。"
-                    : "请填写完整配置并点击「测试连接」，验证通过后即可开启 AI 总结。"
+                    ? "请确认本地 Agent 已安装并点击「测试连接」，验证通过后即可开启 AI 纪要。"
+                    : "请填写完整配置并点击「测试连接」，验证通过后即可开启 AI 纪要。"
                 ClerkInlineTipBanner(tone: .info, message: bannerMessage)
             }
         }
@@ -650,7 +654,7 @@ struct RemoteAISettingsView: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("正在检测本地 Agent 环境…")
-                    .font(.caption)
+                    .font(ClerkDesign.Typography.helperText)
                     .foregroundStyle(.secondary)
             }
         } else if let detectedPath = viewModel.localAgentDetectedPath {
@@ -662,7 +666,7 @@ struct RemoteAISettingsView: View {
                             ? "exclamationmark.triangle.fill"
                             : "checkmark.circle.fill"
                     )
-                    .font(.caption.weight(.medium))
+                    .font(ClerkDesign.Typography.helperTextMedium)
                     .foregroundStyle(viewModel.localAgentVersionOutdated ? .orange : .green)
 
                     Text(detectedPath)
@@ -802,12 +806,12 @@ struct RemoteAISettingsView: View {
             if efforts == [.cliDefault] {
                 LabeledContent {
                     Text("跟随 CLI 默认（当前模型不支持单独调节）")
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(.secondary)
                 } label: {
                     ClerkLabelWithTip(
                         title: "思考级别",
-                        summary: "控制模型在总结与声纹归并时的推理深度。",
+                        summary: "控制模型在纪要与声纹归并时的推理深度。",
                         detail: "当前所选模型不区分思考级别。"
                     )
                 }
@@ -819,7 +823,7 @@ struct RemoteAISettingsView: View {
                 } label: {
                     ClerkLabelWithTip(
                         title: "思考级别",
-                        summary: "控制模型在总结与声纹归并时的推理深度，选项随所选模型动态适配。",
+                        summary: "控制模型在纪要与声纹归并时的推理深度，选项随所选模型动态适配。",
                         detail: "「低」最快最省额度；「中」兼顾速度与多人声纹归并质量；「高」适合极复杂会议。"
                     )
                 }
@@ -829,7 +833,7 @@ struct RemoteAISettingsView: View {
         Toggle(isOn: $viewModel.config.ai.localAgent.allowArchiveReadAccess) {
             ClerkLabelWithTip(
                 title: "允许参考历史纪要（只读）",
-                summary: "允许本地 Agent 在总结时只读参考本地归档目录中的历史会议纪要摘要索引，更容易识别熟人称呼与项目背景。",
+                summary: "允许本地 Agent 在纪要时只读参考本地归档目录中的历史会议纪要摘要索引，更容易识别熟人称呼与项目背景。",
                 detail: "Clerk 仅在临时工作目录生成有容量上限的只读摘要索引 archive_context.md（自动排除对话实录与调试目录），不会授予真实归档目录写入或遍历权限。",
                 badge: "只读"
             )
@@ -877,11 +881,11 @@ struct RemoteAISettingsView: View {
                 ProgressView().controlSize(.small)
             } else if let result = viewModel.aiTestResult {
                 Text(result)
-                    .font(.caption)
+                    .font(ClerkDesign.Typography.helperText)
                     .foregroundStyle(result.contains("成功") ? .green : .red)
             } else if viewModel.isAIConnectionVerified {
                 Label("当前配置已通过连接验证", systemImage: "checkmark.circle.fill")
-                    .font(.caption)
+                    .font(ClerkDesign.Typography.helperText)
                     .foregroundStyle(.green)
             }
         }
@@ -941,7 +945,7 @@ struct RemoteAISettingsView: View {
     }
 
     private var summaryPromptSection: some View {
-        Section("会议总结提示词（支持自定义）") {
+        Section("会议纪要提示词（支持自定义）") {
             HStack {
                 let isCustom = viewModel.config.ai.isUsingCustomSummaryPrompt
                 Text(isCustom ? "已自定义" : "系统默认")
@@ -955,8 +959,8 @@ struct RemoteAISettingsView: View {
                     .foregroundStyle(isCustom ? Color.accentColor : Color.secondary)
 
                 ClerkInfoTip(
-                    title: "会议总结提示词",
-                    summary: "自定义「会议总结（文档 2）」的风格、重点与结构偏好。",
+                    title: "会议纪要提示词",
+                    summary: "自定义「会议纪要（文档 2）」的风格、重点与结构偏好。",
                     detail: "阶段 1–3（ASR 纠错、角色判定、段落合并）由系统托管以保证稳定与高保真；输出格式协议会自动附加在提示词末尾。"
                 )
 
@@ -1029,7 +1033,7 @@ struct RemoteAISettingsView: View {
                     HStack {
                         ClerkLabelWithTip(
                             title: "执行超时上限（秒）",
-                            summary: "单条录音交给本地 Agent 总结的最长等待时间，范围 60–1800 秒。",
+                            summary: "单条录音交给本地 Agent 纪要的最长等待时间，范围 60–1800 秒。",
                             detail: "超时后会自动终止子进程并标记失败，你可以随时重试或切回云端 API。"
                         )
                         Spacer()
@@ -1068,7 +1072,7 @@ struct RemoteAISettingsView: View {
 
 struct PushSettingsView: View {
     @Bindable var viewModel: AppViewModel
-    @State private var selectedProvider: PushProvider = .feishu
+    @State private var selectedProvider: PushProvider = .localDirectory
     @State private var userLookupQuery = ""
     @State private var copiedPermissions = false
     @State private var showGuide = false
@@ -1079,6 +1083,7 @@ struct PushSettingsView: View {
         case appSecret
         case receiveID
         case folderToken
+        case localDirectoryPath
     }
 
     private var botChatPickerBinding: Binding<String> {
@@ -1095,7 +1100,7 @@ struct PushSettingsView: View {
         Binding(
             get: { viewModel.config.feishu.rootFolderToken },
             set: { newValue in
-                viewModel.config.feishu.rootFolderToken = FeishuSetupHelper.extractFolderToken(from: newValue)
+                viewModel.config.feishu.rootFolderToken = FeishuSetupHelper.normalizeArchiveTargetInput(newValue)
             }
         )
     }
@@ -1121,13 +1126,15 @@ struct PushSettingsView: View {
                 switch selectedProvider {
                 case .feishu:
                     feishuSections
+                case .localDirectory:
+                    localDirectorySections
                 }
             }
             .formStyle(.grouped)
         }
         .onAppear {
-            if let active = viewModel.config.activePushProvider {
-                selectedProvider = active
+            if let firstEnabled = viewModel.config.enabledPushProviders.first {
+                selectedProvider = firstEnabled
             }
         }
         .onChange(of: focusedField) { oldValue, newValue in
@@ -1166,20 +1173,21 @@ struct PushSettingsView: View {
             Spacer()
 
             HStack(spacing: 6) {
-                if let active = viewModel.config.activePushProvider {
+                let enabled = viewModel.config.enabledPushProviders
+                if !enabled.isEmpty {
                     Circle()
                         .fill(Color.green)
                         .frame(width: 7, height: 7)
-                    Text("当前启用：\(active.displayName)")
-                        .font(.caption.weight(.medium))
+                    Text("当前启用：\(enabled.map(\.displayName).joined(separator: "、"))")
+                        .font(ClerkDesign.Typography.helperTextMedium)
                         .foregroundStyle(.secondary)
                 } else {
                     Text("未启用推送")
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(.secondary)
                 }
             }
-            .help("多个推送工具互斥，同时仅可启用一个")
+            .help("支持同时启用多个推送渠道，各渠道独立投递")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1191,14 +1199,71 @@ struct PushSettingsView: View {
             Toggle(isOn: providerEnabledBinding(for: .feishu)) {
                 ClerkLabelWithTip(
                     title: "启用飞书推送",
-                    summary: "录音完成 AI 总结后自动归档飞书云文档并推送文档链接。",
-                    detail: "多个推送工具互斥，同时仅可启用一个；开启当前工具会自动关闭其他推送工具。"
+                    summary: "录音完成 AI 纪要后自动归档飞书云文档并推送文档链接。",
+                    detail: "可与「本地目录」等其他推送渠道同时启用，各渠道互不影响。"
                 )
             }
         }
 
         selfBuiltAppSections
             .disabled(!viewModel.config.isPushProviderEnabled(.feishu))
+    }
+
+    @ViewBuilder
+    private var localDirectorySections: some View {
+        Section("接入方式") {
+            Toggle(isOn: providerEnabledBinding(for: .localDirectory)) {
+                ClerkLabelWithTip(
+                    title: "启用本地目录推送",
+                    summary: "录音完成 AI 纪要后，将标准 Markdown 会议纪要平铺导出到指定目录。",
+                    detail: "可与「飞书」等其他推送渠道同时启用，各渠道互不影响。"
+                )
+            }
+
+            Text("写入的是标准 Markdown 语法的纯净会议纪要文档，适用于 Obsidian、Logseq、本地笔记库或网盘同步目录等；不包含对话实录、原始音频与调试日志。默认平铺写入目标目录，同名文件自动追加 _2、_3 序号且不覆盖已有内容，也不会随 Clerk 删除或重跑而移除。")
+                .font(ClerkDesign.Typography.helperText)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Section("目标目录") {
+            HStack {
+                TextField("目标目录路径", text: $viewModel.config.localDirectoryPush.directoryPath, prompt: Text("~/Documents/Vault/Meetings"))
+                    .focused($focusedField, equals: .localDirectoryPath)
+                    .onSubmit {
+                        viewModel.autoSaveNow()
+                    }
+                Button("选择…") {
+                    chooseLocalDirectoryPushFolder()
+                }
+                .buttonStyle(.clerkSecondary)
+                Button("打开") {
+                    viewModel.openLocalDirectoryPushFolder()
+                }
+                .buttonStyle(.clerkSecondary)
+                .disabled(viewModel.config.localDirectoryPush.directoryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.localDirectoryPushValidationError != nil)
+            }
+
+            if viewModel.config.isPushProviderEnabled(.localDirectory),
+               let error = viewModel.localDirectoryPushValidationError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(ClerkDesign.Typography.helperText)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(!viewModel.config.isPushProviderEnabled(.localDirectory))
+    }
+
+    private func chooseLocalDirectoryPushFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            viewModel.config.localDirectoryPush.directoryPath = url.path
+            viewModel.autoSaveNow()
+        }
     }
 
     @ViewBuilder
@@ -1246,7 +1311,7 @@ struct PushSettingsView: View {
                     ProgressView().controlSize(.small)
                 } else if let result = viewModel.feishuVerifyResult {
                     Text(result)
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(result.contains("成功") ? .green : .red)
                 }
             }
@@ -1277,7 +1342,7 @@ struct PushSettingsView: View {
 
                 if let lookupResult = viewModel.feishuUserLookupResult {
                     Text(lookupResult)
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(lookupResult.contains("open_id") ? .green : .red)
                 }
 
@@ -1298,14 +1363,14 @@ struct PushSettingsView: View {
                         ProgressView().controlSize(.small)
                     } else if !viewModel.feishuBotChats.isEmpty {
                         Text("找到 \(viewModel.feishuBotChats.count) 个群")
-                            .font(.caption)
+                            .font(ClerkDesign.Typography.helperText)
                             .foregroundStyle(.secondary)
                     }
                 }
 
                 if let chatsError = viewModel.feishuChatsError {
                     Text(chatsError)
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(.red)
                 }
 
@@ -1325,7 +1390,7 @@ struct PushSettingsView: View {
             }
         }
 
-        Section("3. 云文档归档目录（自动创建或粘贴链接）") {
+        Section("3. 云文档归档目录（云盘文件夹或知识库节点）") {
             HStack {
                 if viewModel.config.feishu.rootFolderToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button("一键创建「Clerk 归档」目录并授权给我") {
@@ -1349,26 +1414,46 @@ struct PushSettingsView: View {
             if let folderResult = viewModel.feishuFolderSetupResult {
                 HStack(spacing: 8) {
                     Text(folderResult)
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(folderResult.contains("失败") ? .red : .green)
                     if let folderURL = viewModel.feishuCreatedFolderURL {
                         Button("在飞书中打开目录") {
                             viewModel.openFeishuDoc(urlString: folderURL)
                         }
                         .buttonStyle(.clerkLink)
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                     }
                 }
             }
 
             TextField(
-                "或直接粘贴飞书云盘文件夹链接 / folder_token",
+                "或直接粘贴云盘文件夹 / 知识库链接 / folder_token",
                 text: folderTokenBinding,
-                prompt: Text("https://xxx.feishu.cn/drive/folder/fldcnXXXX")
+                prompt: Text("https://xxx.feishu.cn/drive/folder/... 或 /wiki/...")
             )
             .focused($focusedField, equals: .folderToken)
             .onSubmit {
                 viewModel.autoSaveNow()
+            }
+
+            switch viewModel.feishuArchiveTargetParseResult {
+            case .empty:
+                EmptyView()
+            case .valid(.driveFolder):
+                EmptyView()
+            case .valid(.wikiNode):
+                Label(
+                    "已识别为飞书知识库节点，将按 yyyy-MM 自动创建月份子节点并归档。请确保应用已开通 wiki:wiki 权限，并已添加为该知识空间成员或管理员。",
+                    systemImage: "info.circle"
+                )
+                .font(ClerkDesign.Typography.helperText)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            case let .invalid(message):
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(ClerkDesign.Typography.helperText)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
 
@@ -1386,7 +1471,7 @@ struct PushSettingsView: View {
                     ProgressView().controlSize(.small)
                 } else if let result = viewModel.feishuTestResult {
                     Text(result)
-                        .font(.caption)
+                        .font(ClerkDesign.Typography.helperText)
                         .foregroundStyle(result.contains("成功") ? .green : .red)
                 }
             }
@@ -1396,9 +1481,9 @@ struct PushSettingsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("1. 点击「打开飞书开放平台」创建企业自建应用，并开启「机器人」能力，复制 App ID 与 App Secret 填入上方。")
                     Text("2. 点击上方「复制一键导入权限 JSON」，在飞书后台「权限管理 → 批量导入权限」粘贴并发布应用。")
-                    Text("3. 回到本页使用第 2、3 步的「自动查找 ID」和「一键创建目录」，无需手动翻找任何 Token。")
+                    Text("3. 回到本页使用第 2、3 步的「自动查找 ID」和「一键创建目录」，或直接粘贴云盘文件夹 / 知识库节点链接（使用知识库时需将应用机器人添加为该知识空间成员）。")
                 }
-                .font(.caption)
+                .font(ClerkDesign.Typography.helperText)
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 4)
             }

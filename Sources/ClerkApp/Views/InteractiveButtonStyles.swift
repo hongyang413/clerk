@@ -24,6 +24,16 @@ private final class PointingHandCursorManager {
             isPushed = false
         }
     }
+
+    static func cardAction(isIconOnly: Bool) -> ClerkControlMetrics {
+        ClerkControlMetrics(
+            font: ClerkDesign.Typography.cardAction,
+            horizontalPadding: isIconOnly ? 8 : 11,
+            verticalPadding: 4.5,
+            minHeight: ClerkDesign.Spacing.cardActionHeight,
+            cornerRadius: ClerkDesign.Radius.cardAction
+        )
+    }
 }
 
 private struct PointingHandCursorModifier: ViewModifier {
@@ -54,6 +64,16 @@ private struct PointingHandCursorModifier: ViewModifier {
                 }
         }
     }
+
+    static func cardAction(isIconOnly: Bool) -> ClerkControlMetrics {
+        ClerkControlMetrics(
+            font: ClerkDesign.Typography.cardAction,
+            horizontalPadding: isIconOnly ? 8 : 11,
+            verticalPadding: 4.5,
+            minHeight: ClerkDesign.Spacing.cardActionHeight,
+            cornerRadius: ClerkDesign.Radius.cardAction
+        )
+    }
 }
 
 extension View {
@@ -76,52 +96,65 @@ private struct ClerkControlMetrics {
         switch controlSize {
         case .mini:
             return ClerkControlMetrics(
-                font: .system(size: 10.5, weight: .medium),
-                horizontalPadding: isIconOnly ? 5 : 7,
+                font: .system(size: 11, weight: .medium),
+                horizontalPadding: isIconOnly ? 5.5 : 8,
                 verticalPadding: 2.5,
-                minHeight: 18,
-                cornerRadius: 4.5
+                minHeight: 20,
+                cornerRadius: ClerkDesign.Radius.controlMini
             )
         case .small:
             return ClerkControlMetrics(
-                font: .system(size: 11.5, weight: .medium),
-                horizontalPadding: isIconOnly ? 6 : 9,
-                verticalPadding: 3.5,
-                minHeight: 22,
-                cornerRadius: 5.5
+                font: .system(size: 12, weight: .medium),
+                horizontalPadding: isIconOnly ? 6.5 : 10,
+                verticalPadding: 3,
+                minHeight: 25,
+                cornerRadius: ClerkDesign.Radius.controlSmall
             )
         case .large, .extraLarge:
             return ClerkControlMetrics(
-                font: .system(size: 13.5, weight: .semibold),
-                horizontalPadding: isIconOnly ? 9 : 14,
-                verticalPadding: 6.5,
-                minHeight: 30,
-                cornerRadius: 7
+                font: .system(size: 14, weight: .semibold),
+                horizontalPadding: isIconOnly ? 10 : 16,
+                verticalPadding: 7,
+                minHeight: 34,
+                cornerRadius: 8.5
             )
         case .regular:
             fallthrough
         @unknown default:
             return ClerkControlMetrics(
                 font: .system(size: 13, weight: .medium),
-                horizontalPadding: isIconOnly ? 7.5 : 12,
-                verticalPadding: 4.5,
-                minHeight: 26,
-                cornerRadius: 6
+                horizontalPadding: isIconOnly ? 8 : 13,
+                verticalPadding: 5,
+                minHeight: ClerkDesign.Spacing.toolbarHeight,
+                cornerRadius: ClerkDesign.Radius.control
             )
         }
+    }
+
+    static func cardAction(isIconOnly: Bool) -> ClerkControlMetrics {
+        ClerkControlMetrics(
+            font: ClerkDesign.Typography.cardAction,
+            horizontalPadding: isIconOnly ? 8 : 11,
+            verticalPadding: 4.5,
+            minHeight: ClerkDesign.Spacing.cardActionHeight,
+            cornerRadius: ClerkDesign.Radius.cardAction
+        )
     }
 }
 
 // MARK: - Primary Button Style
 
 struct ClerkPrimaryButtonStyle: ButtonStyle {
+    var isCardAction: Bool = false
+
     func makeBody(configuration: Configuration) -> some View {
-        ClerkPrimaryButtonBody(configuration: configuration)
+        ClerkPrimaryButtonBody(configuration: configuration, isCardAction: isCardAction)
     }
 }
 
 private struct ClerkPrimaryButtonBody: View {
     let configuration: ButtonStyleConfiguration
+    let isCardAction: Bool
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.controlSize) private var controlSize
     @Environment(\.colorScheme) private var colorScheme
@@ -136,7 +169,9 @@ private struct ClerkPrimaryButtonBody: View {
     }
 
     var body: some View {
-        let metrics = ClerkControlMetrics.resolve(for: controlSize, isIconOnly: false)
+        let metrics = isCardAction
+            ? ClerkControlMetrics.cardAction(isIconOnly: false)
+            : ClerkControlMetrics.resolve(for: controlSize, isIconOnly: false)
         let shape = RoundedRectangle(cornerRadius: metrics.cornerRadius, style: .continuous)
 
         configuration.label
@@ -185,13 +220,15 @@ struct ClerkSecondaryButtonStyle: ButtonStyle {
     var isIconOnly: Bool = false
     var isDestructive: Bool = false
     var isActive: Bool = false
+    var isCardAction: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
         ClerkSecondaryButtonBody(
             configuration: configuration,
             isIconOnly: isIconOnly,
             isDestructive: isDestructive,
-            isActive: isActive
+            isActive: isActive,
+            isCardAction: isCardAction
         )
     }
 }
@@ -201,6 +238,7 @@ private struct ClerkSecondaryButtonBody: View {
     let isIconOnly: Bool
     let isDestructive: Bool
     let isActive: Bool
+    let isCardAction: Bool
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.controlSize) private var controlSize
@@ -241,13 +279,17 @@ private struct ClerkSecondaryButtonBody: View {
             return colorScheme == .dark ? Color.white.opacity(0.20) : Color.primary.opacity(0.12)
         }
         if showHover {
-            return colorScheme == .dark ? Color.white.opacity(0.15) : Color.primary.opacity(0.075)
+            return isCardAction
+                ? ClerkDesign.Surface.cardActionHoverFill(for: colorScheme)
+                : (colorScheme == .dark ? Color.white.opacity(0.15) : Color.primary.opacity(0.075))
         }
         return neutralIdleFill
     }
 
     private var neutralIdleFill: Color {
-        colorScheme == .dark ? Color.white.opacity(0.08) : Color(nsColor: .controlBackgroundColor)
+        isCardAction
+            ? ClerkDesign.Surface.cardActionFill(for: colorScheme)
+            : ClerkDesign.Surface.controlFill(for: colorScheme)
     }
 
     private var borderColor: Color {
@@ -257,15 +299,18 @@ private struct ClerkSecondaryButtonBody: View {
         if isDestructive && showHover {
             return Color.red.opacity(0.45)
         }
-        return Color.primary.opacity(
-            showHover
-                ? (colorScheme == .dark ? 0.28 : 0.24)
-                : (colorScheme == .dark ? 0.16 : 0.14)
-        )
+        if showHover {
+            return Color.primary.opacity(colorScheme == .dark ? 0.28 : 0.22)
+        }
+        return isCardAction
+            ? ClerkDesign.Surface.cardActionBorder(for: colorScheme)
+            : ClerkDesign.Surface.controlBorder(for: colorScheme)
     }
 
     var body: some View {
-        let metrics = ClerkControlMetrics.resolve(for: controlSize, isIconOnly: isIconOnly)
+        let metrics = isCardAction
+            ? ClerkControlMetrics.cardAction(isIconOnly: isIconOnly)
+            : ClerkControlMetrics.resolve(for: controlSize, isIconOnly: isIconOnly)
         let shape = RoundedRectangle(cornerRadius: metrics.cornerRadius, style: .continuous)
 
         configuration.label
@@ -278,7 +323,7 @@ private struct ClerkSecondaryButtonBody: View {
             .background(shape.fill(fillColor))
             .overlay(shape.stroke(borderColor, lineWidth: 0.75))
             .shadow(
-                color: (colorScheme == .light && isEnabled && !configuration.isPressed && !isActive)
+                color: (colorScheme == .light && isEnabled && !configuration.isPressed && !isActive && !isCardAction)
                     ? Color.black.opacity(0.05)
                     : Color.clear,
                 radius: 0.5,
@@ -507,7 +552,7 @@ struct ClerkSegmentedControl<Option: Hashable & Identifiable>: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let trackShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let trackShape = RoundedRectangle(cornerRadius: ClerkDesign.Radius.control, style: .continuous)
         HStack(spacing: 2) {
             ForEach(options) { option in
                 let isSelected = selection == option
@@ -520,9 +565,12 @@ struct ClerkSegmentedControl<Option: Hashable & Identifiable>: View {
                 .buttonStyle(ClerkSegmentButtonStyle(isSelected: isSelected))
             }
         }
-        .padding(2)
+        .padding(3)
         .background(
-            trackShape.fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+            trackShape.fill(Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.055))
+        )
+        .overlay(
+            trackShape.stroke(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07), lineWidth: 0.75)
         )
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -563,21 +611,21 @@ private struct ClerkSegmentButtonBody: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ClerkDesign.Radius.pillSegment, style: .continuous)
         configuration.label
-            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+            .font(ClerkDesign.Typography.toolbarControl.weight(isSelected ? .semibold : .medium))
             .foregroundStyle(isSelected ? Color.primary : (showHover ? Color.primary : Color.secondary))
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .padding(.vertical, 3.5)
-            .frame(minHeight: 22)
+            .frame(minHeight: 24)
             .background(shape.fill(fillColor))
             .shadow(
                 color: isSelected
                     ? Color.black.opacity(colorScheme == .dark ? 0.25 : 0.10)
                     : Color.clear,
-                radius: 1,
+                radius: 1.5,
                 x: 0,
-                y: 0.5
+                y: 0.75
             )
             .contentShape(shape)
             .onHover { hovering in
@@ -585,6 +633,7 @@ private struct ClerkSegmentButtonBody: View {
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+            .pointingHandCursor()
     }
 }
 
@@ -605,13 +654,9 @@ private struct ClerkSelectableCardModifier: ViewModifier {
             return Color.accentColor.opacity(showHover ? 0.12 : 0.08)
         }
         if showHover {
-            return colorScheme == .dark
-                ? Color.white.opacity(0.08)
-                : Color.primary.opacity(0.04)
+            return ClerkDesign.Surface.cardHoverFill(for: colorScheme)
         }
-        return colorScheme == .dark
-            ? Color.white.opacity(0.05)
-            : Color(nsColor: .controlBackgroundColor)
+        return ClerkDesign.Surface.cardFill(for: colorScheme)
     }
 
     private var strokeColor: Color {
@@ -621,11 +666,11 @@ private struct ClerkSelectableCardModifier: ViewModifier {
         if showHover {
             return Color.primary.opacity(colorScheme == .dark ? 0.20 : 0.14)
         }
-        return Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08)
+        return ClerkDesign.Surface.cardBorder(for: colorScheme)
     }
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ClerkDesign.Radius.card, style: .continuous)
         content
             .background(fillColor, in: shape)
             .overlay(
@@ -633,11 +678,11 @@ private struct ClerkSelectableCardModifier: ViewModifier {
             )
             .shadow(
                 color: (colorScheme == .light && !isSelected)
-                    ? Color.black.opacity(0.04)
+                    ? Color.black.opacity(0.05)
                     : Color.clear,
-                radius: 0.5,
+                radius: 2,
                 x: 0,
-                y: 0.5
+                y: 1
             )
             .contentShape(shape)
             .onHover { hovering in
@@ -751,6 +796,10 @@ extension View {
 
 extension ButtonStyle where Self == ClerkPrimaryButtonStyle {
     static var clerkPrimary: ClerkPrimaryButtonStyle { ClerkPrimaryButtonStyle() }
+
+    static func clerkPrimary(isCardAction: Bool) -> ClerkPrimaryButtonStyle {
+        ClerkPrimaryButtonStyle(isCardAction: isCardAction)
+    }
 }
 
 extension ButtonStyle where Self == ClerkSecondaryButtonStyle {
@@ -759,12 +808,14 @@ extension ButtonStyle where Self == ClerkSecondaryButtonStyle {
     static func clerkSecondary(
         isIconOnly: Bool = false,
         isDestructive: Bool = false,
-        isActive: Bool = false
+        isActive: Bool = false,
+        isCardAction: Bool = false
     ) -> ClerkSecondaryButtonStyle {
         ClerkSecondaryButtonStyle(
             isIconOnly: isIconOnly,
             isDestructive: isDestructive,
-            isActive: isActive
+            isActive: isActive,
+            isCardAction: isCardAction
         )
     }
 }

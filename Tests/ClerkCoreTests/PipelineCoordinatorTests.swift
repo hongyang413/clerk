@@ -444,4 +444,129 @@ struct PipelineCoordinatorTests {
         let savedLog = debugRoot.appendingPathComponent(failedFolders[0]).appendingPathComponent("05_local_agent_io.log")
         #expect(try String(contentsOf: savedLog, encoding: .utf8) == "debug io")
     }
+
+    @Test("Skips local_directory_export on local-only recording without failing")
+    func skipsLocalDirectoryExportWhenNoAISummary() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-local-dir-skip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceFile = tempDir.appendingPathComponent("local_only.m4a")
+        try Data("AUDIO".utf8).write(to: sourceFile)
+
+        let stateStore = try SQLiteStateStore(databaseURL: tempDir.appendingPathComponent("state.sqlite"))
+        let localArchive = MockArchiveTarget(id: "local_markdown", displayName: "Local")
+        let localDirExport = MockArchiveTarget(id: LocalDirectoryArchive.channelID, displayName: "本地目录")
+
+        let coordinator = PipelineCoordinator(
+            stateStore: stateStore,
+            configProvider: { ClerkConfig() },
+            normalizer: MockAudioNormalizer(duration: 12.0),
+            workerClient: MockWorkerClient(),
+            postProcessor: PassthroughPostProcessor(),
+            archiveTargets: [localArchive, localDirExport],
+            notifiers: [],
+            stagingDirectory: tempDir.appendingPathComponent("staging"),
+            artifactsDirectory: tempDir.appendingPathComponent("artifacts")
+        )
+
+        let audio = DiscoveredAudio(
+            sourceID: "vm-local-only-skip",
+            fileURL: sourceFile,
+            title: "Local Only",
+            recordedAt: Date(),
+            contentHash: "hash_local_only_skip"
+        )
+        let rec = try await coordinator.enqueue(audio)!
+        await coordinator.drainQueue()
+
+        let doneRec = try await stateStore.recording(id: rec.id)
+        #expect(doneRec?.status == .done)
+        #expect(await localArchive.callCount == 1)
+        #expect(await localDirExport.callCount == 0)
+        let deliveries = try await stateStore.deliveries(forRecordingID: rec.id)
+        #expect(!deliveries.contains(where: { $0.channelID == LocalDirectoryArchive.channelID }))
+    }
+
+    @Test("Targeted repush triggers only selected provider channels")
+    func targetedRepushTriggersOnlySelectedProvider() async throws {
+        struct TargetedNotifier: Notifier {
+            let id: String
+            let displayName: String
+            let onNotify: @Sendable () async -> Void
+            func validateConfig() async throws {}
+            func notify(artifact: MeetingArtifact, archives: [ArchiveRecord]) async throws {
+                await onNotify()
+            }
+            func sendTest() async throws {}
+        }
+
+        actor Counter {
+            var count = 0
+            func inc() { count += 1 }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-targeted-repush-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceFile = tempDir.appendingPathComponent("sync.m4a")
+        try Data("AUDIO".utf8).write(to: sourceFile)
+
+        let stateStore = try SQLiteStateStore(databaseURL: tempDir.appendingPathComponent("state.sqlite"))
+        let localArchive = MockArchiveTarget(id: "local_markdown", displayName: "Local")
+        let feishuArchive = MockArchiveTarget(id: "feishu_doc", displayName: "Feishu")
+        let localDirExport = MockArchiveTarget(id: LocalDirectoryArchive.channelID, displayName: "本地目录")
+        let feishuNotifierCounter = Counter()
+        let feishuNotifier = TargetedNotifier(
+            id: "feishu_bot_card",
+            displayName: "飞书消息",
+            onNotify: { await feishuNotifierCounter.inc() }
+        )
+
+        let coordinator = PipelineCoordinator(
+            stateStore: stateStore,
+            configProvider: { ClerkConfig() },
+            normalizer: MockAudioNormalizer(duration: 20.0),
+            workerClient: MockWorkerClient(),
+            postProcessor: MockPostProcessor(),
+            archiveTargets: [localArchive, feishuArchive, localDirExport],
+            notifiers: [feishuNotifier],
+            stagingDirectory: tempDir.appendingPathComponent("staging"),
+            artifactsDirectory: tempDir.appendingPathComponent("artifacts")
+        )
+
+        let audio = DiscoveredAudio(
+            sourceID: "vm-targeted-repush",
+            fileURL: sourceFile,
+            title: "Targeted Sync",
+            recordedAt: Date(),
+            contentHash: "hash_targeted_repush"
+        )
+        let rec = try await coordinator.enqueue(audio)!
+        await coordinator.drainQueue()
+
+        #expect(await localArchive.callCount == 1)
+        #expect(await feishuArchive.callCount == 1)
+        #expect(await localDirExport.callCount == 1)
+        #expect(await feishuNotifierCounter.count == 1)
+
+        try await coordinator.repush(recordingID: rec.id, providers: [.localDirectory])
+        await coordinator.drainQueue()
+
+        #expect(await localArchive.callCount == 1)
+        #expect(await feishuArchive.callCount == 1)
+        #expect(await localDirExport.callCount == 2)
+        #expect(await feishuNotifierCounter.count == 1)
+
+        try await coordinator.repush(recordingID: rec.id, providers: [.feishu])
+        await coordinator.drainQueue()
+
+        #expect(await localArchive.callCount == 1)
+        #expect(await feishuArchive.callCount == 2)
+        #expect(await localDirExport.callCount == 2)
+        #expect(await feishuNotifierCounter.count == 2)
+    }
 }

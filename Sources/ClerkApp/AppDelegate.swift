@@ -226,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if !viewModel.needsOnboarding {
             let pauseItem = NSMenuItem(
-                title: viewModel.isPaused ? "恢复监听" : "暂停监听",
+                title: viewModel.isPaused ? "恢复同步" : "暂停同步",
                 action: #selector(menuTogglePauseWatching),
                 keyEquivalent: ""
             )
@@ -273,15 +273,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let window = NSWindow(contentViewController: hostingController)
         window.title = "Clerk"
+        window.titleVisibility = .hidden
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        window.setContentSize(NSSize(width: 920, height: 640))
-        window.minSize = NSSize(width: 780, height: 520)
+        window.setContentSize(ClerkDesign.Window.defaultSize)
+        window.minSize = ClerkDesign.Window.minSize
         window.isReleasedWhenClosed = false
         window.center()
         window.setFrameAutosaveName("ClerkMainWindow")
+        migrateMainWindowSizeIfNeeded(window)
         window.delegate = self
 
         mainWindow = window
+    }
+
+    private func migrateMainWindowSizeIfNeeded(_ window: NSWindow) {
+        let migrationKey = "ClerkMainWindowSizeMigratedV106"
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let target = ClerkDesign.Window.defaultSize
+        let current = window.contentLayoutRect.size
+        if current.width < target.width || current.height < target.height {
+            var desiredWidth = max(current.width, target.width)
+            var desiredHeight = max(current.height, target.height)
+            if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                desiredWidth = min(desiredWidth, max(ClerkDesign.Window.minSize.width, visible.width - 24))
+                desiredHeight = min(desiredHeight, max(ClerkDesign.Window.minSize.height, visible.height - 24))
+            }
+            window.setContentSize(NSSize(width: desiredWidth, height: desiredHeight))
+            window.center()
+        }
+        defaults.set(true, forKey: migrationKey)
     }
 
     private func startStatusObservation() {

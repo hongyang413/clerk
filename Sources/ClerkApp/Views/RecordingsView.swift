@@ -7,11 +7,13 @@ struct RecordingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchText: String = ""
     @State private var filter: RecordingFilter = .daily
+    @State private var timeFilter: RecordingTimeFilter = .all
+    @State private var showTimeFilterPopover: Bool = false
     @State private var showOnlyFailed: Bool = false
     @State private var expandedErrorIDs: Set<String> = []
     @State private var deliveryPopoverRecordID: String?
     @State private var pendingReprocessRecord: RecordingRecord?
-    @State private var pendingRepushRecord: RecordingRecord?
+    @State private var pendingRepushRequest: RepushConfirmationRequest?
     @State private var configGuidance: (message: String, section: MainSection)?
     @State private var isBatchMode: Bool = false
     @State private var selectedRecordIDs: Set<String> = []
@@ -21,7 +23,7 @@ struct RecordingsView: View {
     @FocusState private var isSearchFocused: Bool
 
     enum RecordingFilter: String, CaseIterable, Identifiable {
-        case daily = "日常记录"
+        case daily = "录音纪要"
         case raw = "原始录音"
 
         var id: String { rawValue }
@@ -34,6 +36,12 @@ struct RecordingsView: View {
         let singleTitle: String?
     }
 
+    private struct RepushConfirmationRequest: Identifiable {
+        let id = UUID()
+        let record: RecordingRecord
+        let providers: Set<PushProvider>
+    }
+
     private var deletionModeForCurrentFilter: RecordingDeletionMode {
         filter == .raw ? .hideFromLibrary : .resetToRawUnprocessed
     }
@@ -44,31 +52,55 @@ struct RecordingsView: View {
         }.count
     }
 
-    private var filteredRecordings: [RecordingRecord] {
+    private var tabBaseRecordings: [RecordingRecord] {
         viewModel.allRecordings.filter { record in
             let hasFailedDelivery = viewModel.hasFailedDelivery(for: record.id)
             let isFailure = record.status == .failed || hasFailedDelivery
 
             switch filter {
             case .daily:
-                if record.status != .done && !RecordingDisplay.isInProgress(record.status) && !isFailure {
-                    return false
-                }
-                if showOnlyFailed && !isFailure {
-                    return false
-                }
+                return record.status == .done || RecordingDisplay.isInProgress(record.status) || isFailure
             case .raw:
-                break
+                return true
+            }
+        }
+    }
+
+    private var availableMonths: [AvailableRecordingMonth] {
+        RecordingTimeOrganization.availableMonths(from: tabBaseRecordings)
+    }
+
+    private var recordingDays: Set<RecordingCalendarDay> {
+        RecordingTimeOrganization.recordingDays(from: tabBaseRecordings)
+    }
+
+    private var filteredRecordings: [RecordingRecord] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return tabBaseRecordings.filter { record in
+            if filter == .daily && showOnlyFailed {
+                let hasFailedDelivery = viewModel.hasFailedDelivery(for: record.id)
+                let isFailure = record.status == .failed || hasFailedDelivery
+                if !isFailure {
+                    return false
+                }
             }
 
-            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !timeFilter.matches(record.recordedAt) {
+                return false
+            }
+
             guard !query.isEmpty else { return true }
             let name = record.title ?? URL(fileURLWithPath: record.sourcePath).lastPathComponent
             let summary = record.summaryTitle ?? ""
             return name.localizedCaseInsensitiveContains(query)
                 || summary.localizedCaseInsensitiveContains(query)
+                || RecordingTimeOrganization.matchesNaturalDateQuery(record.recordedAt, query: query)
                 || record.sourcePath.localizedCaseInsensitiveContains(query)
         }
+    }
+
+    private var groupedFilteredRecordings: [RecordingTimeSection] {
+        RecordingTimeOrganization.group(filteredRecordings)
     }
 
     private var selectableIDsInCurrentFilter: [String] {
@@ -87,7 +119,7 @@ struct RecordingsView: View {
                 viewModel: viewModel,
                 filter: filter,
                 pendingReprocessRecord: $pendingReprocessRecord,
-                pendingRepushRecord: $pendingRepushRecord,
+                pendingRepushRequest: $pendingRepushRequest,
                 configGuidance: $configGuidance,
                 pendingDeleteRequest: $pendingDeleteRequest,
                 deleteDialogTitle: deleteDialogTitle,
@@ -122,6 +154,10 @@ struct RecordingsView: View {
                     isSearchFocused = false
                     return .handled
                 }
+                if timeFilter.isActive {
+                    timeFilter = .all
+                    return .handled
+                }
                 return .ignored
             }
             .task {
@@ -145,6 +181,8 @@ struct RecordingsView: View {
             }
             .onChange(of: viewModel.focusFailedRecordingsRequestID) { _, _ in
                 filter = .daily
+                timeFilter = .all
+                searchText = ""
                 showOnlyFailed = (dailyFailureCount > 0)
             }
             .onChange(of: isBatchMode) { _, newValue in
@@ -158,49 +196,80 @@ struct RecordingsView: View {
         let viewModel: AppViewModel
         let filter: RecordingFilter
         @Binding var pendingReprocessRecord: RecordingRecord?
-        @Binding var pendingRepushRecord: RecordingRecord?
+        @Binding var pendingRepushRequest: RepushConfirmationRequest?
         @Binding var configGuidance: (message: String, section: MainSection)?
         @Binding var pendingDeleteRequest: DeleteConfirmationRequest?
         let deleteDialogTitle: String
         let displayTitle: (RecordingRecord) -> String
         let onDeleted: ([String]) -> Void
 
+        private var repushDialogTitle: String {
+            guard let request = pendingRepushRequest else { return "确认推送？" }
+            if request.providers == [.feishu] {
+                return "确认推送到飞书？"
+            }
+            if request.providers == [.localDirectory] {
+                return "确认导出到本地目录？"
+            }
+            return "确认推送到已启用渠道？"
+        }
+
+        private func repushConfirmButtonTitle(for providers: Set<PushProvider>) -> String {
+            if providers == [.feishu] { return "推送到飞书" }
+            if providers == [.localDirectory] { return "导出到本地目录" }
+            return "立即推送"
+        }
+
+        private func repushDialogMessage(for request: RepushConfirmationRequest) -> String {
+            let title = displayTitle(request.record)
+            if request.providers == [.feishu] {
+                let alreadyPushed = viewModel.pushDocURL(for: request.record.id) != nil
+                return alreadyPushed
+                    ? "将为「\(title)」新建一篇飞书云文档并推送文档链接（不会覆盖旧文档）。"
+                    : "将为「\(title)」创建飞书云文档并推送文档链接。"
+            }
+            if request.providers == [.localDirectory] {
+                let alreadyExported = viewModel.exportedLocalFilePath(for: request.record.id) != nil
+                return alreadyExported
+                    ? "将为「\(title)」导出新的标准 Markdown 会议纪要（同名自动追加 _2 等序号，不覆盖旧文件）。"
+                    : "将为「\(title)」导出标准 Markdown 会议纪要到目标目录。"
+            }
+            let names = PushProvider.allCases.filter { request.providers.contains($0) }.map(\.displayName).joined(separator: "、")
+            return "将向 \(names) 推送「\(title)」（已有文件或飞书文档均不会覆盖）。"
+        }
+
         func body(content: Content) -> some View {
             content
                 .confirmationDialog(
-                    "确认重新处理这条录音？",
+                    "确认重新转写并整理这条录音？",
                     isPresented: Binding(
                         get: { pendingReprocessRecord != nil },
                         set: { if !$0 { pendingReprocessRecord = nil } }
                     ),
                     presenting: pendingReprocessRecord
                 ) { record in
-                    Button("重新处理", role: .destructive) {
+                    Button("重新转写并整理", role: .destructive) {
                         Task { await viewModel.reprocessRecording(id: record.id, forceFresh: true) }
                     }
                     Button("取消", role: .cancel) {}
                 } message: { record in
                     let title = displayTitle(record)
-                    Text("将重新执行「\(title)」的整理与归档流程（若启用远端 AI 会再次消耗接口额度）。")
+                    Text("将重新执行「\(title)」的转写与整理归档流程（若启用 AI 纪要会再次消耗接口额度）。")
                 }
                 .confirmationDialog(
-                    "确认推送到飞书？",
+                    repushDialogTitle,
                     isPresented: Binding(
-                        get: { pendingRepushRecord != nil },
-                        set: { if !$0 { pendingRepushRecord = nil } }
+                        get: { pendingRepushRequest != nil },
+                        set: { if !$0 { pendingRepushRequest = nil } }
                     ),
-                    presenting: pendingRepushRecord
-                ) { record in
-                    Button("推送到飞书") {
-                        Task { await viewModel.repushRecording(id: record.id) }
+                    presenting: pendingRepushRequest
+                ) { request in
+                    Button(repushConfirmButtonTitle(for: request.providers)) {
+                        Task { await viewModel.repushRecording(id: request.record.id, providers: request.providers) }
                     }
                     Button("取消", role: .cancel) {}
-                } message: { record in
-                    let title = displayTitle(record)
-                    let alreadyPushed = viewModel.pushDocURL(for: record.id) != nil
-                    Text(alreadyPushed
-                        ? "将为「\(title)」新建一篇飞书云文档并推送文档链接（不会覆盖旧文档）。"
-                        : "将为「\(title)」创建飞书云文档并推送文档链接。")
+                } message: { request in
+                    Text(repushDialogMessage(for: request))
                 }
                 .alert("需要完善配置", isPresented: Binding(
                     get: { configGuidance != nil },
@@ -233,9 +302,9 @@ struct RecordingsView: View {
                 } message: { request in
                     switch request.mode {
                     case .resetToRawUnprocessed:
-                        Text("将从当前列表移除，并在「原始录音」中恢复为「未处理」状态；已生成的录音工作目录（含会议总结、对话实录、音频副本与调试日志）将移入废纸篓（不会删除语音备忘录原音频）。")
+                        Text("将从当前列表移除，并在「原始录音」中恢复为「未处理」状态；已生成的录音工作目录（含会议纪要、对话实录、音频副本与调试日志）将移入废纸篓（不会删除语音备忘录原音频）。")
                     case .hideFromLibrary:
-                        Text("将从 Clerk 所有列表中彻底隐藏，自动扫描不再拉取（可在「原始录音」中手动点击「重新拉取」恢复）；已生成的录音工作目录（含会议总结、对话实录、音频副本与调试日志）将移入废纸篓（不会删除语音备忘录原音频）。")
+                        Text("将从 Clerk 所有列表中彻底隐藏，自动扫描不再拉取（可在「原始录音」中手动点击「重新拉取」恢复）；已生成的录音工作目录（含会议纪要、对话实录、音频副本与调试日志）将移入废纸篓（不会删除语音备忘录原音频）。")
                     }
                 }
         }
@@ -250,6 +319,11 @@ struct RecordingsView: View {
 
             toolbar
             Divider()
+
+            if timeFilter.isActive || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                activeFilterSummaryBar
+                Divider()
+            }
 
             if filter == .daily && dailyFailureCount > 0 {
                 dailyFailureBanner
@@ -272,17 +346,29 @@ struct RecordingsView: View {
             if filteredRecordings.isEmpty {
                 emptyStateView
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(ClerkDesign.Surface.canvasBackground(for: colorScheme))
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 10) {
-                            ForEach(filteredRecordings) { record in
-                                recordingRowCard(record)
-                                    .id(record.id)
+                        LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                            ForEach(groupedFilteredRecordings) { section in
+                                Section {
+                                    VStack(spacing: ClerkDesign.Spacing.cardGap) {
+                                        ForEach(section.records) { record in
+                                            recordingRowCard(record)
+                                                .id(record.id)
+                                        }
+                                    }
+                                    .padding(.horizontal, ClerkDesign.Spacing.pageHorizontal)
+                                    .padding(.top, 10)
+                                    .padding(.bottom, ClerkDesign.Spacing.sectionGap)
+                                } header: {
+                                    timeSectionHeader(section)
+                                }
                             }
                         }
-                        .padding(16)
                     }
+                    .background(ClerkDesign.Surface.canvasBackground(for: colorScheme))
                     .onChange(of: pendingScrollRecordingID) { _, targetID in
                         guard let targetID else { return }
                         withAnimation(.easeInOut(duration: 0.25)) {
@@ -305,6 +391,53 @@ struct RecordingsView: View {
             if filter == .raw && viewModel.hiddenRecordingCount > 0 {
                 Divider()
                 hiddenRecordingsBanner
+            }
+        }
+    }
+
+    private var activeFilterSummaryBar: some View {
+        HStack(spacing: 8) {
+            Text("已筛选 · 共 \(filteredRecordings.count) 条录音")
+                .font(ClerkDesign.Typography.cardMeta)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Spacer()
+            Button("清除筛选") {
+                searchText = ""
+                timeFilter = .all
+            }
+            .buttonStyle(.clerkLink)
+            .font(ClerkDesign.Typography.cardMeta.weight(.medium))
+        }
+        .padding(.horizontal, ClerkDesign.Spacing.pageHorizontal)
+        .padding(.vertical, 6)
+        .background(ClerkDesign.Surface.canvasBackground(for: colorScheme))
+    }
+
+    private func timeSectionHeader(_ section: RecordingTimeSection) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(section.title)
+                    .font(ClerkDesign.Typography.sectionHeader)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("\(section.records.count) 条")
+                    .font(ClerkDesign.Typography.sectionCount)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            Divider()
+                .opacity(0.55)
+        }
+        .padding(.horizontal, ClerkDesign.Spacing.pageHorizontal)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                ClerkDesign.Surface.stickyHeaderScrim(for: colorScheme)
             }
         }
     }
@@ -351,11 +484,11 @@ struct RecordingsView: View {
                 .font(.subheadline.weight(.medium))
             if let action = toast.action {
                 switch action {
-                case let .pushToFeishu(recordingID):
+                case let .pushToExternal(recordingID):
                     Button("推送") {
                         viewModel.dismissToast()
                         if let record = viewModel.allRecordings.first(where: { $0.id == recordingID }) {
-                            handlePushRequest(for: record)
+                            handlePushRequest(for: record, providers: Set(viewModel.configuredPushProviders))
                         }
                     }
                     .buttonStyle(.clerkLink)
@@ -365,6 +498,16 @@ struct RecordingsView: View {
                         Button("打开") {
                             viewModel.dismissToast()
                             viewModel.openFeishuDoc(urlString: url)
+                        }
+                        .buttonStyle(.clerkLink)
+                        .font(.subheadline.weight(.semibold))
+                    }
+                case let .revealLocalExport(recordingID):
+                    if let path = viewModel.exportedLocalFilePath(for: recordingID),
+                       FileManager.default.fileExists(atPath: path) {
+                        Button("查看") {
+                            viewModel.dismissToast()
+                            viewModel.revealInFinder(path: path)
                         }
                         .buttonStyle(.clerkLink)
                         .font(.subheadline.weight(.semibold))
@@ -391,29 +534,32 @@ struct RecordingsView: View {
 
     private func handleResummarizeRequest(for record: RecordingRecord) {
         if !viewModel.isAIConfiguredForResummarize {
-            configGuidance = ("当前未启用或未完整配置远程 AI 模型，请在「远程 AI」设置中完成配置后再触发 AI 总结。", .remoteAI)
+            configGuidance = ("当前未启用或未完整配置 AI 纪要模型，请在「AI 纪要」设置中完成配置后再生成。", .remoteAI)
             return
         }
         Task { await viewModel.resummarizeRecording(id: record.id) }
     }
 
-    private func handlePushRequest(for record: RecordingRecord) {
-        if !viewModel.isFeishuConfiguredForPush {
-            configGuidance = ("当前未启用或未完整配置飞书推送凭证，请在「推送」设置中完成配置后再推送。", .push)
+    private func handlePushRequest(for record: RecordingRecord, providers: Set<PushProvider>? = nil) {
+        let configured = Set(viewModel.configuredPushProviders)
+        let target = providers.map { $0.intersection(configured) } ?? configured
+        if target.isEmpty {
+            configGuidance = ("当前未启用或未完整配置任何推送渠道，请在「推送配置」中完成设置后再推送。", .push)
             return
         }
-        pendingRepushRecord = record
+        pendingRepushRequest = RepushConfirmationRequest(record: record, providers: target)
     }
 
     private var toolbar: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12))
+                    .font(.system(size: 13))
                     .foregroundStyle(.secondary)
 
-                TextField("搜索录音标题或路径…", text: $searchText)
+                TextField("搜索录音标题…", text: $searchText)
                     .textFieldStyle(.plain)
+                    .font(.system(size: 13))
                     .focused($isSearchFocused)
 
                 if !searchText.isEmpty {
@@ -421,7 +567,7 @@ struct RecordingsView: View {
                         searchText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
+                            .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -429,26 +575,65 @@ struct RecordingsView: View {
                     .accessibilityLabel("清除搜索")
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .frame(minHeight: 26)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(minHeight: ClerkDesign.Spacing.toolbarHeight)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.07) : Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: ClerkDesign.Radius.control, style: .continuous)
+                    .fill(ClerkDesign.Surface.controlFill(for: colorScheme))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: ClerkDesign.Radius.control, style: .continuous)
+                    .stroke(ClerkDesign.Surface.controlBorder(for: colorScheme), lineWidth: 0.75)
             )
 
-            Picker("", selection: $filter) {
-                ForEach(RecordingFilter.allCases) { option in
-                    Text(option.rawValue).tag(option)
+            HStack(spacing: 4) {
+                Button {
+                    showTimeFilterPopover.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "calendar")
+                        Text(timeFilter.buttonLabel())
+                            .monospacedDigit()
+                            .lineLimit(1)
+                        if !timeFilter.isActive {
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.clerkSecondary(isActive: timeFilter.isActive))
+                .help("按时间筛选录音")
+                .popover(isPresented: $showTimeFilterPopover, arrowEdge: .bottom) {
+                    RecordingTimeFilterPopover(
+                        selection: $timeFilter,
+                        availableMonths: availableMonths,
+                        recordingDays: recordingDays,
+                        onDismiss: { showTimeFilterPopover = false }
+                    )
+                }
+
+                if timeFilter.isActive {
+                    Button {
+                        timeFilter = .all
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .pointingHandCursor()
+                    .help("清除时间筛选")
+                    .accessibilityLabel("清除时间筛选")
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize(horizontal: true, vertical: false)
+
+            ClerkSegmentedControl(
+                selection: $filter,
+                options: RecordingFilter.allCases,
+                title: \.rawValue
+            )
 
             Button {
                 isBatchMode.toggle()
@@ -465,7 +650,7 @@ struct RecordingsView: View {
                 Image(systemName: "folder")
             }
             .buttonStyle(.clerkSecondary(isIconOnly: true))
-            .help("打开本地 Markdown 归档目录")
+            .help("打开本地归档目录")
 
             Button {
                 Task { await viewModel.manualRescan() }
@@ -481,8 +666,9 @@ struct RecordingsView: View {
             .disabled(viewModel.isRescanning)
             .help("扫描语音备忘录并刷新列表 (⌘R)")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, ClerkDesign.Spacing.pageHorizontal)
+        .padding(.vertical, 11)
+        .background(ClerkDesign.Surface.toolbarBackground(for: colorScheme))
     }
 
     private var dailyFailureBanner: some View {
@@ -635,7 +821,8 @@ struct RecordingsView: View {
     @ViewBuilder
     private var emptyStateView: some View {
         let queryEmpty = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if filter == .daily && showOnlyFailed && queryEmpty {
+        let hasActiveFilter = !queryEmpty || timeFilter.isActive
+        if filter == .daily && showOnlyFailed && !hasActiveFilter {
             ContentUnavailableView {
                 Label("暂无失败录音", systemImage: "checkmark.circle")
             } description: {
@@ -646,7 +833,7 @@ struct RecordingsView: View {
                 }
                 .buttonStyle(.clerkSecondary)
             }
-        } else if filter == .daily && queryEmpty {
+        } else if filter == .daily && !hasActiveFilter {
             ContentUnavailableView {
                 Label("暂无已转写录音", systemImage: "waveform")
             } description: {
@@ -663,7 +850,7 @@ struct RecordingsView: View {
                 }
                 .buttonStyle(.clerkSecondary)
             }
-        } else if filter == .raw && queryEmpty {
+        } else if filter == .raw && !hasActiveFilter {
             ContentUnavailableView {
                 Label("暂无原始录音", systemImage: "waveform")
             } description: {
@@ -685,11 +872,18 @@ struct RecordingsView: View {
                 .buttonStyle(.clerkSecondary)
             }
         } else {
-            ContentUnavailableView(
-                "无匹配录音",
-                systemImage: "waveform.slash",
-                description: Text("尝试调整搜索关键词或切换状态筛选。")
-            )
+            ContentUnavailableView {
+                Label("无匹配录音", systemImage: "waveform.slash")
+            } description: {
+                Text("尝试调整搜索关键词、时间范围或切换状态筛选。")
+            } actions: {
+                Button("清除筛选") {
+                    searchText = ""
+                    timeFilter = .all
+                    showOnlyFailed = false
+                }
+                .buttonStyle(.clerkSecondary)
+            }
         }
     }
 
@@ -727,52 +921,57 @@ struct RecordingsView: View {
         if filter == .raw {
             badge = RecordingDisplay.rawTabBadge(for: record.status)
         } else if record.status == .done && hasFailedDelivery {
-            badge = ("投递失败", .red)
+            badge = ("推送失败", .red)
         } else {
             badge = (RecordingDisplay.stageLabel(for: record.status), RecordingDisplay.statusColor(for: record.status))
         }
 
-        let cardContent = VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 12) {
+        let cardContent = VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 14) {
                 if isBatchMode {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
                         .foregroundStyle(isRunning ? Color.secondary.opacity(0.35) : (isSelected ? Color.accentColor : Color.secondary))
-                        .padding(.top, 2)
                 }
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Text(displayName)
-                            .font(.headline)
+                            .font(ClerkDesign.Typography.cardTitle)
                             .lineLimit(1)
 
                         Text(badge.label)
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(badge.color.opacity(0.14), in: Capsule())
+                            .font(ClerkDesign.Typography.cardBadge)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(badge.color.opacity(colorScheme == .dark ? 0.22 : 0.14), in: Capsule())
                             .foregroundStyle(badge.color)
                     }
 
-                    HStack(spacing: 10) {
-                        Label(RecordingDisplay.formatDate(record.recordedAt), systemImage: "calendar")
+                    HStack(spacing: 14) {
+                        Label(RecordingDisplay.formatCardDate(record.recordedAt), systemImage: "calendar")
+                            .monospacedDigit()
+                            .foregroundStyle(ClerkDesign.Surface.cardMetaPrimary(for: colorScheme))
                         Label(RecordingDisplay.formatDuration(record.durationSeconds), systemImage: "clock")
+                            .monospacedDigit()
+                            .foregroundStyle(ClerkDesign.Surface.cardMetaPrimary(for: colorScheme))
                         if hasDistinctSummary {
                             if filter == .raw, let trimmedSummary {
                                 Text("已生成：\(trimmedSummary)")
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             } else if filter != .raw {
                                 Text("原录音：\(origName)")
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
                         }
-                        if filter != .raw && record.attemptCount > 1 {
+                        if filter != .raw && record.status == .failed && record.attemptCount > 1 {
                             Text("尝试 \(record.attemptCount) 次")
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(ClerkDesign.Typography.cardMeta)
                 }
                 .layoutPriority(1)
 
@@ -816,10 +1015,11 @@ struct RecordingsView: View {
                 errorDetailBox(recordID: record.id, message: combinedError)
             }
         }
-        .padding(12)
+        .padding(.horizontal, ClerkDesign.Spacing.cardPaddingHorizontal)
+        .padding(.vertical, ClerkDesign.Spacing.cardPaddingVertical)
         .overlay {
             if isHighlighted {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: ClerkDesign.Radius.card, style: .continuous)
                     .stroke(Color.accentColor, lineWidth: 2)
             }
         }
@@ -876,86 +1076,128 @@ struct RecordingsView: View {
         )
     }
 
-    private func deliveryRecordsPopover(
+    private func pushControlPopover(
         record: RecordingRecord,
         deliveries: [DeliveryRecord],
         pushDocURL: String?,
         hasFailedDelivery: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let canPushArtifact = record.artifactJSONPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        let hasSummary = viewModel.summaryMarkdownPath(for: record) != nil
+
+        let feishuConfigured = viewModel.isPushProviderConfigured(.feishu)
+        let feishuDeliveries = deliveries.filter {
+            $0.channelID == "feishu_doc" || $0.channelID == "feishu_bot_card" || $0.channelID == "feishu_webhook"
+        }
+        let feishuFailedError = feishuDeliveries
+            .filter { $0.status == .failed }
+            .compactMap { $0.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let feishuHasFailed = feishuDeliveries.contains(where: { $0.status == .failed })
+        let feishuIsPending = feishuDeliveries.contains(where: { $0.status == .pending })
+
+        let localDirConfigured = viewModel.isPushProviderConfigured(.localDirectory)
+        let localDirDeliveries = deliveries.filter { $0.channelID == LocalDirectoryArchive.channelID }
+        let exportedLocalPath = viewModel.exportedLocalFilePath(for: record.id)
+        let exportedLocalExists = exportedLocalPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        let localDirFailedError = localDirDeliveries
+            .filter { $0.status == .failed }
+            .compactMap { $0.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let localDirHasFailed = localDirDeliveries.contains(where: { $0.status == .failed })
+        let localDirIsPending = localDirDeliveries.contains(where: { $0.status == .pending })
+
+        let eligibleProviders: [PushProvider] = {
+            var items: [PushProvider] = []
+            if localDirConfigured && canPushArtifact && hasSummary {
+                items.append(.localDirectory)
+            }
+            if feishuConfigured && canPushArtifact {
+                items.append(.feishu)
+            }
+            return items
+        }()
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("推送记录")
-                    .font(.subheadline.weight(.semibold))
+                Text("推送")
+                    .font(ClerkDesign.Typography.popoverTitle)
                 Spacer()
                 if hasFailedDelivery {
                     Text("有失败项")
-                        .font(.caption2.weight(.medium))
+                        .font(ClerkDesign.Typography.cardBadge)
                         .foregroundStyle(errorForegroundColor)
                 }
             }
 
             Divider()
 
-            if deliveries.isEmpty {
-                Text("暂无投递明细记录。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(deliveries) { delivery in
-                        let label = RecordingDisplay.deliveryChannelLabel(delivery.channelID)
-                        let symbol = delivery.status == .success
-                            ? "checkmark.circle.fill"
-                            : (delivery.status == .failed ? "xmark.circle.fill" : "clock")
-                        let color: Color = delivery.status == .success
-                            ? .green
-                            : (delivery.status == .failed ? errorForegroundColor : .secondary)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Image(systemName: symbol)
-                                    .font(.caption)
-                                    .foregroundStyle(color)
-                                Text(label)
-                                    .font(.caption.weight(.medium))
-                                Spacer()
-                                Text(deliveryStatusLabel(delivery.status))
-                                    .font(.caption2)
-                                    .foregroundStyle(color)
-                            }
-
-                            if delivery.status == .failed,
-                               let err = delivery.lastError?.trimmingCharacters(in: .whitespacesAndNewlines),
-                               !err.isEmpty {
-                                HStack(alignment: .top, spacing: 6) {
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(errorForegroundColor)
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Spacer(minLength: 4)
-                                    Button("复制") {
-                                        viewModel.copyToClipboard(err)
-                                    }
-                                    .buttonStyle(.clerkLink)
-                                    .font(.caption)
-                                }
-                                .padding(6)
-                                .background(
-                                    Color.red.opacity(colorScheme == .dark ? 0.14 : 0.07),
-                                    in: RoundedRectangle(cornerRadius: 6)
-                                )
-                            }
+            VStack(spacing: 10) {
+                // 本地目录渠道（固定第一位）
+                pushChannelRow(
+                    title: "本地目录",
+                    icon: "folder",
+                    status: localDirChannelStatus(
+                        configured: localDirConfigured,
+                        hasSummary: hasSummary,
+                        hasFailed: localDirHasFailed,
+                        isPending: localDirIsPending,
+                        hasExported: exportedLocalPath != nil
+                    ),
+                    errorText: localDirHasFailed ? localDirFailedError : nil
+                ) {
+                    if let exportedLocalPath {
+                        Button("查看") {
+                            deliveryPopoverRecordID = nil
+                            viewModel.revealInFinder(path: exportedLocalPath)
                         }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
+                        .disabled(!exportedLocalExists)
+                        .help(exportedLocalExists ? "在访达中定位已导出的 Markdown 文件" : "导出文件可能已被移动或删除")
+                    }
+
+                    if !localDirConfigured {
+                        Button("去配置") {
+                            deliveryPopoverRecordID = nil
+                            viewModel.selectedSection = .push
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
+                    } else if localDirHasFailed {
+                        Button("重试") {
+                            deliveryPopoverRecordID = nil
+                            Task { await viewModel.retryFailedDeliveries(recordingID: record.id) }
+                        }
+                        .buttonStyle(.clerkPrimary)
+                        .controlSize(.small)
+                    } else if canPushArtifact && hasSummary {
+                        Button(exportedLocalPath != nil ? "重新导出" : "导出") {
+                            deliveryPopoverRecordID = nil
+                            handlePushRequest(for: record, providers: [.localDirectory])
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
                     }
                 }
-            }
 
-            if pushDocURL != nil || hasFailedDelivery {
                 Divider()
-                HStack(spacing: 8) {
+                    .opacity(0.6)
+
+                // 飞书渠道
+                pushChannelRow(
+                    title: "飞书",
+                    icon: "doc.richtext",
+                    status: feishuChannelStatus(
+                        configured: feishuConfigured,
+                        hasFailed: feishuHasFailed,
+                        isPending: feishuIsPending,
+                        hasDoc: pushDocURL != nil
+                    ),
+                    errorText: feishuHasFailed ? feishuFailedError : nil
+                ) {
                     if let pushDocURL {
-                        Button("打开飞书文档") {
+                        Button("打开") {
                             deliveryPopoverRecordID = nil
                             viewModel.openFeishuDoc(urlString: pushDocURL)
                         }
@@ -963,21 +1205,147 @@ struct RecordingsView: View {
                         .controlSize(.small)
                     }
 
-                    Spacer()
-
-                    if hasFailedDelivery {
-                        Button("重试失败项") {
+                    if !feishuConfigured {
+                        Button("去配置") {
+                            deliveryPopoverRecordID = nil
+                            viewModel.selectedSection = .push
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
+                    } else if feishuHasFailed {
+                        Button("重试") {
                             deliveryPopoverRecordID = nil
                             Task { await viewModel.retryFailedDeliveries(recordingID: record.id) }
                         }
                         .buttonStyle(.clerkPrimary)
                         .controlSize(.small)
+                    } else if canPushArtifact {
+                        Button(pushDocURL != nil ? "重推" : "推送") {
+                            deliveryPopoverRecordID = nil
+                            handlePushRequest(for: record, providers: [.feishu])
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
                     }
                 }
             }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button("推送配置") {
+                    deliveryPopoverRecordID = nil
+                    viewModel.selectedSection = .push
+                }
+                .buttonStyle(.clerkLink)
+                .font(ClerkDesign.Typography.cardMeta)
+
+                Spacer()
+
+                if hasFailedDelivery {
+                    Button("重试失败项") {
+                        deliveryPopoverRecordID = nil
+                        Task { await viewModel.retryFailedDeliveries(recordingID: record.id) }
+                    }
+                    .buttonStyle(.clerkPrimary)
+                    .controlSize(.small)
+                } else if eligibleProviders.count >= 2 {
+                    Button("推送到全部") {
+                        deliveryPopoverRecordID = nil
+                        handlePushRequest(for: record, providers: Set(eligibleProviders))
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.small)
+                }
+            }
         }
-        .padding(12)
-        .frame(width: 300, alignment: .leading)
+        .padding(14)
+        .frame(width: 356, alignment: .leading)
+    }
+
+    private func feishuChannelStatus(
+        configured: Bool,
+        hasFailed: Bool,
+        isPending: Bool,
+        hasDoc: Bool
+    ) -> (label: String, color: Color, icon: String) {
+        if hasFailed { return ("推送失败", errorForegroundColor, "xmark.circle.fill") }
+        if isPending { return ("推送中", .secondary, "clock") }
+        if hasDoc { return ("已推送", .green, "checkmark.circle.fill") }
+        if !configured { return ("未配置", .secondary, "minus.circle") }
+        return ("未推送", .secondary, "circle")
+    }
+
+    private func localDirChannelStatus(
+        configured: Bool,
+        hasSummary: Bool,
+        hasFailed: Bool,
+        isPending: Bool,
+        hasExported: Bool
+    ) -> (label: String, color: Color, icon: String) {
+        if hasFailed { return ("导出失败", errorForegroundColor, "xmark.circle.fill") }
+        if isPending { return ("导出中", .secondary, "clock") }
+        if hasExported { return ("已导出", .green, "checkmark.circle.fill") }
+        if !configured { return ("未配置", .secondary, "minus.circle") }
+        if !hasSummary { return ("需 AI 纪要", .orange, "exclamationmark.circle") }
+        return ("未导出", .secondary, "circle")
+    }
+
+    private func pushChannelRow<Actions: View>(
+        title: String,
+        icon: String,
+        status: (label: String, color: Color, icon: String),
+        errorText: String?,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                    HStack(spacing: 4) {
+                        Image(systemName: status.icon)
+                            .font(.system(size: 10.5))
+                        Text(status.label)
+                            .font(ClerkDesign.Typography.helperText)
+                    }
+                    .foregroundStyle(status.color)
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 6) {
+                    actions()
+                }
+            }
+
+            if let errorText {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(errorText)
+                        .font(ClerkDesign.Typography.helperText)
+                        .foregroundStyle(errorForegroundColor)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("复制") {
+                        viewModel.copyToClipboard(errorText)
+                    }
+                    .buttonStyle(.clerkLink)
+                    .font(ClerkDesign.Typography.helperText)
+                }
+                .padding(7)
+                .background(
+                    Color.red.opacity(colorScheme == .dark ? 0.14 : 0.07),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+            }
+        }
     }
 
     private func deliveryStatusLabel(_ status: DeliveryStatus) -> String {
@@ -1036,8 +1404,7 @@ struct RecordingsView: View {
         } label: {
             Label(isPlaying ? "暂停" : "试听", systemImage: isPlaying ? "pause.fill" : "play.fill")
         }
-        .buttonStyle(.clerkSecondary)
-        .controlSize(.small)
+        .buttonStyle(.clerkSecondary(isCardAction: true))
         .help(isPlaying ? "暂停试听" : "试听原录音")
     }
 
@@ -1107,6 +1474,7 @@ struct RecordingsView: View {
     private func jumpToDailyRecord(id: String) {
         viewModel.audioPlayer.stopIfOrigin(.rawList)
         searchText = ""
+        timeFilter = .all
         showOnlyFailed = false
         filter = .daily
         Task { @MainActor in
@@ -1130,7 +1498,7 @@ struct RecordingsView: View {
 
         let isThisPlaying = viewModel.audioPlayer.activeRecordingID == record.id && viewModel.audioPlayer.isPlaying
 
-        HStack(spacing: 6) {
+        HStack(spacing: ClerkDesign.Spacing.cardActionSpacing) {
             if filter == .raw {
                 rawPlayButton(for: record, isPlaying: isThisPlaying)
 
@@ -1138,14 +1506,17 @@ struct RecordingsView: View {
                     Button("转写处理") {
                         Task { await viewModel.reprocessRecording(id: record.id) }
                     }
-                    .buttonStyle(.clerkPrimary)
-                    .controlSize(.small)
+                    .buttonStyle(.clerkPrimary(isCardAction: true))
+                } else if record.status == .done && (summaryPath != nil || dialoguePath != nil) {
+                    Button("查看纪要") {
+                        viewModel.previewRecording(record, preferredTab: summaryPath != nil ? .summary : .dialogue)
+                    }
+                    .buttonStyle(.clerkSecondary(isCardAction: true))
                 } else {
-                    Button("查看记录") {
+                    Button("查看进度") {
                         jumpToDailyRecord(id: record.id)
                     }
-                    .buttonStyle(.clerkSecondary)
-                    .controlSize(.small)
+                    .buttonStyle(.clerkSecondary(isCardAction: true))
                 }
 
                 moreActionsMenu(
@@ -1157,14 +1528,13 @@ struct RecordingsView: View {
                 )
             } else if isRunning {
                 Text("处理中…")
-                    .font(.caption)
+                    .font(ClerkDesign.Typography.cardMeta)
                     .foregroundStyle(.secondary)
             } else if record.status == .cancelled {
                 Button("重试") {
                     Task { await viewModel.reprocessRecording(id: record.id, forceFresh: false) }
                 }
-                .buttonStyle(.clerkPrimary)
-                .controlSize(.small)
+                .buttonStyle(.clerkPrimary(isCardAction: true))
 
                 moreActionsMenu(
                     record: record,
@@ -1173,15 +1543,14 @@ struct RecordingsView: View {
                     hasFailedDelivery: hasFailedDelivery,
                     isRunning: isRunning
                 )
-            } else if record.status == .failed || hasFailedDelivery {
+            } else if record.status == .failed {
                 Button("重试") {
                     Task { await viewModel.retryFailedDeliveries(recordingID: record.id) }
                 }
-                .buttonStyle(.clerkPrimary)
-                .controlSize(.small)
+                .buttonStyle(.clerkPrimary(isCardAction: true))
 
                 if showDeliveryButton {
-                    deliveryRecordsButton(
+                    pushControlButton(
                         record: record,
                         deliveries: deliveries,
                         pushDocURL: pushDocURL,
@@ -1197,28 +1566,19 @@ struct RecordingsView: View {
                     isRunning: isRunning
                 )
             } else if record.status == .done {
-                if summaryPath != nil {
-                    Button("查看总结") {
-                        viewModel.previewRecording(record, preferredTab: .summary)
+                if summaryPath != nil || dialoguePath != nil {
+                    Button("查看纪要") {
+                        viewModel.previewRecording(record, preferredTab: summaryPath != nil ? .summary : .dialogue)
                     }
-                    .buttonStyle(.clerkPrimary)
-                    .controlSize(.small)
-                } else if dialoguePath != nil {
-                    Button("查看对话") {
-                        viewModel.previewRecording(record, preferredTab: .dialogue)
-                    }
-                    .buttonStyle(.clerkPrimary)
-                    .controlSize(.small)
+                    .buttonStyle(.clerkSecondary(isCardAction: true))
                 }
 
-                if showDeliveryButton {
-                    deliveryRecordsButton(
-                        record: record,
-                        deliveries: deliveries,
-                        pushDocURL: pushDocURL,
-                        hasFailedDelivery: hasFailedDelivery
-                    )
-                }
+                pushControlButton(
+                    record: record,
+                    deliveries: deliveries,
+                    pushDocURL: pushDocURL,
+                    hasFailedDelivery: hasFailedDelivery
+                )
 
                 moreActionsMenu(
                     record: record,
@@ -1231,8 +1591,7 @@ struct RecordingsView: View {
                 Button("转写处理") {
                     Task { await viewModel.reprocessRecording(id: record.id) }
                 }
-                .buttonStyle(.clerkPrimary)
-                .controlSize(.small)
+                .buttonStyle(.clerkPrimary(isCardAction: true))
 
                 moreActionsMenu(
                     record: record,
@@ -1245,7 +1604,7 @@ struct RecordingsView: View {
         }
     }
 
-    private func deliveryRecordsButton(
+    private func pushControlButton(
         record: RecordingRecord,
         deliveries: [DeliveryRecord],
         pushDocURL: String?,
@@ -1256,7 +1615,7 @@ struct RecordingsView: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "paperplane")
-                Text("推送记录")
+                Text("推送")
                 if hasFailedDelivery {
                     Circle()
                         .fill(errorForegroundColor)
@@ -1264,10 +1623,9 @@ struct RecordingsView: View {
                 }
             }
         }
-        .buttonStyle(.clerkSecondary)
-        .controlSize(.small)
+        .buttonStyle(.clerkSecondary(isCardAction: true))
         .popover(isPresented: deliveryPopoverBinding(for: record.id), arrowEdge: .bottom) {
-            deliveryRecordsPopover(
+            pushControlPopover(
                 record: record,
                 deliveries: deliveries,
                 pushDocURL: pushDocURL,
@@ -1283,7 +1641,7 @@ struct RecordingsView: View {
         hasFailedDelivery: Bool,
         isRunning: Bool
     ) -> some View {
-        Menu {
+        MoreActionsMenuTrigger {
             recordingMenuItems(
                 record: record,
                 displayName: displayName,
@@ -1292,24 +1650,58 @@ struct RecordingsView: View {
                 isRunning: isRunning,
                 isContextMenu: false
             )
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 22)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .background(
-            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.14), lineWidth: 0.75)
-        )
-        .help("更多操作")
+    }
+
+    private struct MoreActionsMenuTrigger<MenuContent: View>: View {
+        @ViewBuilder let content: () -> MenuContent
+        @Environment(\.colorScheme) private var colorScheme
+        @State private var isHovered = false
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: ClerkDesign.Radius.cardAction, style: .continuous)
+            ZStack {
+                shape
+                    .fill(
+                        isHovered
+                            ? ClerkDesign.Surface.cardActionHoverFill(for: colorScheme)
+                            : ClerkDesign.Surface.cardActionFill(for: colorScheme)
+                    )
+                    .overlay(
+                        shape.stroke(
+                            isHovered
+                                ? Color.primary.opacity(colorScheme == .dark ? 0.28 : 0.22)
+                                : ClerkDesign.Surface.cardActionBorder(for: colorScheme),
+                            lineWidth: 0.75
+                        )
+                    )
+
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(isHovered ? Color.primary : Color.secondary)
+                    .allowsHitTesting(false)
+
+                Menu {
+                    content()
+                } label: {
+                    Text("   ")
+                        .foregroundStyle(.clear)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(width: 34, height: ClerkDesign.Spacing.cardActionHeight)
+            }
+            .frame(width: 34, height: ClerkDesign.Spacing.cardActionHeight)
+            .contentShape(shape)
+            .onHover { hovering in
+                isHovered = hovering
+            }
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+            .pointingHandCursor()
+            .help("更多操作")
+            .accessibilityLabel("更多操作")
+        }
     }
 
     @ViewBuilder
@@ -1327,21 +1719,29 @@ struct RecordingsView: View {
         let deleteTitle = filter == .raw ? "删除并隐藏" : "删除"
 
         if filter == .raw {
-            let isThisPlaying = viewModel.audioPlayer.activeRecordingID == record.id && viewModel.audioPlayer.isPlaying
-            Button(isThisPlaying ? "暂停" : "播放") {
-                viewModel.audioPlayer.togglePlayback(
-                    recordingID: record.id,
-                    primaryPath: record.sourcePath,
-                    fallbackURL: viewModel.workspaceAudioFallbackURL(for: record),
-                    origin: .rawList
-                )
-            }
-            if record.status == .ignoredExisting {
-                Button("转写处理") {
-                    Task { await viewModel.reprocessRecording(id: record.id) }
+            if isContextMenu {
+                let isThisPlaying = viewModel.audioPlayer.activeRecordingID == record.id && viewModel.audioPlayer.isPlaying
+                Button(isThisPlaying ? "暂停" : "试听") {
+                    viewModel.audioPlayer.togglePlayback(
+                        recordingID: record.id,
+                        primaryPath: record.sourcePath,
+                        fallbackURL: viewModel.workspaceAudioFallbackURL(for: record),
+                        origin: .rawList
+                    )
                 }
-            } else {
-                Button("在日常记录中查看") {
+                if record.status == .ignoredExisting {
+                    Button("转写处理") {
+                        Task { await viewModel.reprocessRecording(id: record.id) }
+                    }
+                } else if record.status == .done && (summaryPath != nil || dialoguePath != nil) {
+                    Button("查看纪要") {
+                        viewModel.previewRecording(record, preferredTab: summaryPath != nil ? .summary : .dialogue)
+                    }
+                }
+                Divider()
+            }
+            if record.status != .ignoredExisting {
+                Button("在「录音纪要」中定位") {
                     jumpToDailyRecord(id: record.id)
                 }
             }
@@ -1360,11 +1760,11 @@ struct RecordingsView: View {
             }
         } else if isRunning {
             if workspaceURL != nil {
-                Button("查看工作目录") {
+                Button("打开工作目录") {
                     viewModel.openWorkspaceDirectory(for: record)
                 }
             }
-        } else if record.status == .failed || hasFailedDelivery {
+        } else if record.status == .failed {
             if isContextMenu {
                 Button("重试") {
                     Task { await viewModel.retryFailedDeliveries(recordingID: record.id) }
@@ -1372,48 +1772,35 @@ struct RecordingsView: View {
                 Divider()
             }
 
-            let hasDocItems = (dialoguePath != nil) || (summaryPath != nil) || (pushDocURL != nil)
-            if dialoguePath != nil {
-                Button("查看对话") {
-                    viewModel.previewRecording(record, preferredTab: .dialogue)
-                }
-            }
+            let hasDocItems = (summaryPath != nil) || (dialoguePath != nil)
             if summaryPath != nil {
-                Button("查看总结") {
+                Button("查看纪要") {
                     viewModel.previewRecording(record, preferredTab: .summary)
                 }
             }
-            if summaryPath != nil || dialoguePath != nil {
-                Button("用外部应用打开") {
-                    viewModel.openDefaultExternalMarkdown(for: record)
-                }
-            }
-            if let pushDocURL {
-                Button("打开飞书文档") {
-                    viewModel.openFeishuDoc(urlString: pushDocURL)
+            if dialoguePath != nil {
+                Button("查看对话实录") {
+                    viewModel.previewRecording(record, preferredTab: .dialogue)
                 }
             }
             if hasDocItems {
+                Button("用外部应用打开") {
+                    viewModel.openDefaultExternalMarkdown(for: record)
+                }
                 Divider()
             }
 
             if let transcriptPath = record.transcriptJSONPath,
                FileManager.default.fileExists(atPath: transcriptPath) {
-                Button("重新 AI 总结") {
+                Button("重新生成纪要") {
                     handleResummarizeRequest(for: record)
                 }
             }
-            if let artifactPath = record.artifactJSONPath,
-               FileManager.default.fileExists(atPath: artifactPath) {
-                Button(pushDocURL != nil ? "重新推送到飞书" : "推送到飞书") {
-                    handlePushRequest(for: record)
-                }
-            }
-            Button("重新处理") {
+            Button("重新转写并整理") {
                 pendingReprocessRecord = record
             }
             if workspaceURL != nil {
-                Button("查看工作目录") {
+                Button("打开工作目录") {
                     viewModel.openWorkspaceDirectory(for: record)
                 }
             }
@@ -1426,23 +1813,17 @@ struct RecordingsView: View {
                 )
             }
         } else if record.status == .done {
-            if isContextMenu {
-                if summaryPath != nil {
-                    Button("查看总结") {
-                        viewModel.previewRecording(record, preferredTab: .summary)
-                    }
-                } else if dialoguePath != nil {
-                    Button("查看对话") {
-                        viewModel.previewRecording(record, preferredTab: .dialogue)
-                    }
+            if isContextMenu, summaryPath != nil || dialoguePath != nil {
+                Button("查看纪要") {
+                    viewModel.previewRecording(record, preferredTab: summaryPath != nil ? .summary : .dialogue)
                 }
             }
 
             let showDialogueItem = (summaryPath != nil) && (dialoguePath != nil)
             let hasAnyLocalDoc = (summaryPath != nil) || (dialoguePath != nil)
-            let hasDocItems = showDialogueItem || hasAnyLocalDoc || (pushDocURL != nil)
+            let hasDocItems = showDialogueItem || hasAnyLocalDoc
             if showDialogueItem {
-                Button("查看对话") {
+                Button("查看对话实录") {
                     viewModel.previewRecording(record, preferredTab: .dialogue)
                 }
             }
@@ -1451,32 +1832,21 @@ struct RecordingsView: View {
                     viewModel.openDefaultExternalMarkdown(for: record)
                 }
             }
-            if let pushDocURL {
-                Button("打开飞书文档") {
-                    viewModel.openFeishuDoc(urlString: pushDocURL)
-                }
-            }
             if hasDocItems {
                 Divider()
             }
 
             if let transcriptPath = record.transcriptJSONPath,
                FileManager.default.fileExists(atPath: transcriptPath) {
-                Button("重新 AI 总结") {
+                Button("重新生成纪要") {
                     handleResummarizeRequest(for: record)
                 }
             }
-            if let artifactPath = record.artifactJSONPath,
-               FileManager.default.fileExists(atPath: artifactPath) {
-                Button(pushDocURL != nil ? "重新推送到飞书" : "推送到飞书") {
-                    handlePushRequest(for: record)
-                }
-            }
-            Button("重新处理") {
+            Button("重新转写并整理") {
                 pendingReprocessRecord = record
             }
             if workspaceURL != nil {
-                Button("查看工作目录") {
+                Button("打开工作目录") {
                     viewModel.openWorkspaceDirectory(for: record)
                 }
             }
@@ -1496,7 +1866,7 @@ struct RecordingsView: View {
                 Divider()
             }
             if workspaceURL != nil {
-                Button("查看工作目录") {
+                Button("打开工作目录") {
                     viewModel.openWorkspaceDirectory(for: record)
                 }
                 Divider()

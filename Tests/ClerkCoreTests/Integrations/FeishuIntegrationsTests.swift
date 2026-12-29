@@ -639,4 +639,234 @@ struct FeishuIntegrationsTests {
         #expect(result.createdNew == false)
         #expect(createCalled.withLock { $0 } == false)
     }
+
+    @Test func parseArchiveTargetHandlesDriveWikiTokensAndInvalidLinks() {
+        #expect(FeishuSetupHelper.requiredPermissionsJSON.contains("\"wiki:wiki\""))
+        #expect(FeishuSetupHelper.parseArchiveTarget(from: "   ") == .empty)
+        #expect(FeishuSetupHelper.normalizeArchiveTargetInput("   ") == "")
+
+        #expect(
+            FeishuSetupHelper.parseArchiveTarget(from: "fldcnABC123")
+                == .valid(.driveFolder(token: "fldcnABC123", webBaseURL: nil))
+        )
+        #expect(
+            FeishuSetupHelper.parseArchiveTarget(from: "https://example.feishu.cn/drive/folder/fldcnXYZ789?from=copy")
+                == .valid(.driveFolder(token: "fldcnXYZ789", webBaseURL: URL(string: "https://example.feishu.cn")!))
+        )
+        #expect(
+            FeishuSetupHelper.normalizeArchiveTargetInput("https://example.feishu.cn/drive/folder/fldcnXYZ789?from=copy")
+                == "fldcnXYZ789"
+        )
+
+        let wikiURL = "https://example.feishu.cn/wiki/wikcnRootNodeToken001?from=from_copylink#section"
+        #expect(
+            FeishuSetupHelper.parseArchiveTarget(from: wikiURL)
+                == .valid(.wikiNode(nodeToken: "wikcnRootNodeToken001", webBaseURL: URL(string: "https://example.feishu.cn")!))
+        )
+        #expect(
+            FeishuSetupHelper.normalizeArchiveTargetInput(wikiURL)
+                == "https://example.feishu.cn/wiki/wikcnRootNodeToken001"
+        )
+
+        if case .invalid = FeishuSetupHelper.parseArchiveTarget(from: "https://example.feishu.cn/docx/doxcn123") {
+            // expected
+        } else {
+            Issue.record("Expected /docx/ URL to be rejected")
+        }
+        if case .invalid = FeishuSetupHelper.parseArchiveTarget(from: "https://example.feishu.cn/wiki/space/12345") {
+            // expected
+        } else {
+            Issue.record("Expected /wiki/space/ URL to be rejected")
+        }
+        if case .invalid = FeishuSetupHelper.parseArchiveTarget(from: "https://example.feishu.cn/wiki/settings/12345") {
+            // expected
+        } else {
+            Issue.record("Expected /wiki/settings/ URL to be rejected")
+        }
+    }
+
+    @Test func docArchiveSupportsWikiNodeWithMonthlySubnodeAndCaching() async throws {
+        let stateLock = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+        let monthNodeCreateCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let docBlockWrites = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let session = MockURLProtocol.makeSession { request in
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? ""
+
+            if path == "/open-apis/auth/v3/tenant_access_token/internal" {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "tenant_access_token": "t-wiki", "expire": 7200]
+                )
+            }
+            if path == "/open-apis/wiki/v2/spaces/get_node", method == "GET" {
+                #expect(request.url?.query?.contains("token=wikcnRootNodeToken001") == true)
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: [
+                        "code": 0,
+                        "msg": "ok",
+                        "data": [
+                            "node": [
+                                "space_id": "space_999",
+                                "node_token": "wikcnRootNodeToken001",
+                                "obj_token": "dox_root_wiki",
+                                "obj_type": "docx",
+                                "title": "会议纪要根目录",
+                            ],
+                        ],
+                    ]
+                )
+            }
+            if path == "/open-apis/wiki/v2/spaces/space_999/nodes", method == "GET" {
+                #expect(request.url?.query?.contains("parent_node_token=wikcnRootNodeToken001") == true)
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: [
+                        "code": 0,
+                        "msg": "ok",
+                        "data": [
+                            "items": [],
+                            "has_more": false,
+                        ],
+                    ]
+                )
+            }
+            if path == "/open-apis/wiki/v2/spaces/space_999/nodes", method == "POST" {
+                let data = MockURLProtocol.requestBodyData(from: request)!
+                let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+
+                let title = json["title"] as? String ?? ""
+                if title == "2026-12" {
+                    monthNodeCreateCount.withLock { $0 += 1 }
+                    #expect(json["parent_node_token"] as? String == "wikcnRootNodeToken001")
+                    return try MockURLProtocol.jsonResponse(
+                        url: request.url!,
+                        jsonObject: [
+                            "code": 0,
+                            "msg": "ok",
+                            "data": [
+                                "node": [
+                                    "space_id": "space_999",
+                                    "node_token": "node_month_2026_12",
+                                    "obj_token": "dox_month_2026_12",
+                                    "obj_type": "docx",
+                                    "title": "2026-12",
+                                ],
+                            ],
+                        ]
+                    )
+                }
+
+                #expect(json["parent_node_token"] as? String == "node_month_2026_12")
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: [
+                        "code": 0,
+                        "msg": "ok",
+                        "data": [
+                            "node": [
+                                "space_id": "space_999",
+                                "node_token": "node_meeting_001",
+                                "obj_token": "dox_meeting_001",
+                                "obj_type": "docx",
+                                "title": title,
+                            ],
+                        ],
+                    ]
+                )
+            }
+            if path.contains("/open-apis/docx/v1/documents/dox_meeting_001/blocks/"), method == "POST" {
+                docBlockWrites.withLock { $0 += 1 }
+                let data = MockURLProtocol.requestBodyData(from: request)!
+                let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+                let children = json["children"] as? [[String: Any]] ?? []
+                let created = children.enumerated().map { idx, _ in ["block_id": "blk_\(idx)"] }
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "data": ["children": created]]
+                )
+            }
+            throw IntegrationError.invalidURL("Unhandled mock path: \(method) \(path)")
+        }
+
+        let authClient = FeishuAuthClient(appID: "cli_1", appSecret: "sec_1", session: session)
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let docArchive = FeishuDocArchive(
+            authClient: authClient,
+            rootFolderToken: "https://example.feishu.cn/wiki/wikcnRootNodeToken001",
+            session: session,
+            timeZone: utc,
+            cacheLookup: { key in stateLock.withLock { $0[key] } },
+            cacheStore: { key, value in stateLock.withLock { $0[key] = value } }
+        )
+
+        var comps = DateComponents()
+        comps.year = 2026
+        comps.month = 12
+        comps.day = 29
+        comps.hour = 10
+        comps.minute = 0
+        comps.timeZone = utc
+        let recordedAt = Calendar(identifier: .gregorian).date(from: comps)!
+
+        let artifact = MeetingArtifact(
+            recordingID: "rec-wiki-1",
+            title: "知识库归档测试",
+            category: .meeting,
+            recordedAt: recordedAt,
+            duration: 120,
+            summary: "测试摘要",
+            actionItems: [],
+            decisions: [],
+            keyTopics: [],
+            cleanedTranscript: [],
+            rawTranscript: []
+        )
+
+        let record = try await docArchive.archive(artifact: artifact)
+        #expect(record.targetID == "feishu_doc")
+        #expect(record.externalID == "dox_meeting_001")
+        #expect(record.location == "https://example.feishu.cn/wiki/node_meeting_001")
+        #expect(monthNodeCreateCount.withLock { $0 } == 1)
+        #expect(docBlockWrites.withLock { $0 } > 0)
+
+        // Second run should hit month-node cache and NOT create another 2026-12 node
+        _ = try await docArchive.archive(artifact: artifact)
+        #expect(monthNodeCreateCount.withLock { $0 } == 1)
+    }
+
+    @Test func docArchiveRejectsInvalidURLAndTranslatesFriendlyErrors() async throws {
+        let calledAPI = OSAllocatedUnfairLock(initialState: false)
+        let invalidSession = MockURLProtocol.makeSession { request in
+            calledAPI.withLock { $0 = true }
+            throw IntegrationError.invalidURL("Should not call API for invalid URL")
+        }
+        let invalidAuth = FeishuAuthClient(appID: "cli_1", appSecret: "sec_1", session: invalidSession)
+        let invalidArchive = FeishuDocArchive(
+            authClient: invalidAuth,
+            rootFolderToken: "https://example.feishu.cn/docx/doxcnInvalid",
+            session: invalidSession
+        )
+        do {
+            try await invalidArchive.validateConfig()
+            Issue.record("Expected invalid URL to throw invalidConfiguration")
+        } catch let error as IntegrationError {
+            if case let .invalidConfiguration(msg) = error {
+                #expect(msg.contains("不支持"))
+            } else {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
+        #expect(calledAPI.withLock { $0 } == false)
+
+        let err1061002 = FeishuDocArchive.friendlyAPIError(code: 1061002, message: "params error.")
+        #expect(err1061002.errorDescription?.contains("1061002") == true)
+        #expect(err1061002.errorDescription?.contains("参数错误") == true)
+
+        let err131006 = FeishuDocArchive.friendlyAPIError(code: 131006, message: "permission denied")
+        #expect(err131006.errorDescription?.contains("wiki:wiki") == true)
+        #expect(err131006.errorDescription?.contains("131006") == true)
+    }
 }

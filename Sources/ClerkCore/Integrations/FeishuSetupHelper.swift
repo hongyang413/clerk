@@ -45,6 +45,17 @@ public struct FeishuSetupFolderResult: Sendable, Equatable {
     }
 }
 
+public enum FeishuArchiveTarget: Sendable, Equatable {
+    case driveFolder(token: String, webBaseURL: URL?)
+    case wikiNode(nodeToken: String, webBaseURL: URL?)
+}
+
+public enum FeishuArchiveTargetParseResult: Sendable, Equatable {
+    case empty
+    case valid(FeishuArchiveTarget)
+    case invalid(String)
+}
+
 public final class FeishuSetupHelper: Sendable {
     public static let openPlatformURL = URL(string: "https://open.feishu.cn/app")!
     public static let defaultArchiveFolderName = "Clerk 归档"
@@ -60,25 +71,93 @@ public final class FeishuSetupHelper: Sendable {
           "im:message",
           "im:message:send_as_bot",
           "im:chat:readonly",
-          "contact:user.id:readonly"
+          "contact:user.id:readonly",
+          "wiki:wiki"
         ],
         "user": []
       }
     }
     """
 
-    public static func extractFolderToken(from input: String) -> String {
+    public static func parseArchiveTarget(from input: String) -> FeishuArchiveTargetParseResult {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
+        guard !trimmed.isEmpty else { return .empty }
 
-        if let range = trimmed.range(of: "/folder/") {
-            let suffix = trimmed[range.upperBound...]
-            let tokenPart = suffix.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" }).first
-            if let tokenPart, !tokenPart.isEmpty {
-                return String(tokenPart)
+        let lowercased = trimmed.lowercased()
+        let looksLikeURL = trimmed.contains("://")
+            || lowercased.contains(".feishu.cn/")
+            || lowercased.contains(".larksuite.com/")
+            || lowercased.hasPrefix("feishu.cn/")
+            || lowercased.hasPrefix("larksuite.com/")
+
+        if looksLikeURL {
+            let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+            guard let url = URL(string: candidate) else {
+                return .invalid("链接格式无效，请粘贴飞书云盘文件夹链接（/drive/folder/...）或知识库节点链接（/wiki/...）")
             }
+
+            let webBaseURL: URL?
+            if let scheme = url.scheme, !scheme.isEmpty, let host = url.host, !host.isEmpty {
+                var baseComponents = URLComponents()
+                baseComponents.scheme = scheme
+                baseComponents.host = host
+                baseComponents.port = url.port
+                webBaseURL = baseComponents.url
+            } else {
+                webBaseURL = nil
+            }
+
+            let segments = url.pathComponents.filter { $0 != "/" }
+            if let folderIndex = segments.firstIndex(of: "folder"),
+               folderIndex + 1 < segments.count {
+                let token = segments[folderIndex + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !token.isEmpty {
+                    return .valid(.driveFolder(token: token, webBaseURL: webBaseURL))
+                }
+            }
+
+            if let wikiIndex = segments.firstIndex(of: "wiki"),
+               wikiIndex + 1 < segments.count {
+                let nextSegment = segments[wikiIndex + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                let nextLower = nextSegment.lowercased()
+                if nextLower == "space" || nextLower == "settings" {
+                    return .invalid("请粘贴具体的飞书知识库节点链接（形如 https://xxx.feishu.cn/wiki/节点Token），而非知识空间或设置页链接")
+                }
+                if !nextSegment.isEmpty {
+                    return .valid(.wikiNode(nodeToken: nextSegment, webBaseURL: webBaseURL))
+                }
+            }
+
+            if segments.contains("docx") || segments.contains("docs") {
+                return .invalid("不支持普通飞书云文档链接，请粘贴飞书云盘文件夹链接（/drive/folder/...）或知识库节点链接（/wiki/...）")
+            }
+
+            return .invalid("无法识别该飞书链接，请粘贴飞书云盘文件夹链接（/drive/folder/...）或知识库节点链接（/wiki/...）")
         }
-        return trimmed
+
+        if trimmed.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "?" || $0 == "#" }) {
+            return .invalid("目录标识格式不正确，请粘贴飞书云盘文件夹链接、知识库节点链接或纯 folder_token")
+        }
+
+        return .valid(.driveFolder(token: trimmed, webBaseURL: nil))
+    }
+
+    public static func normalizeArchiveTargetInput(_ input: String) -> String {
+        switch parseArchiveTarget(from: input) {
+        case .empty:
+            return ""
+        case let .valid(.driveFolder(token, _)):
+            return token
+        case let .valid(.wikiNode(nodeToken, webBaseURL)):
+            let base = (webBaseURL?.absoluteString ?? "https://feishu.cn").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return "\(base)/wiki/\(nodeToken)"
+        case .invalid:
+            return input.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    public static func extractFolderToken(from input: String) -> String {
+        normalizeArchiveTargetInput(input)
     }
 
     public static func normalizeMobile(_ raw: String) -> String {

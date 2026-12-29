@@ -34,7 +34,7 @@ Options:
   --dmg-only             Skip Swift build/app assembly and package the existing dist/Clerk.app
                          into .dmg + .sha256.
   --version <ver>        Version string for CFBundleShortVersionString and DMG filename
-                         (default: 1.0.5; leading 'v' is normalized automatically).
+                         (default: 1.0.6; leading 'v' is normalized automatically).
   -h, --help             Show this help message.
 
 Environment variables:
@@ -103,7 +103,7 @@ done
 if [[ "${DMG_ONLY}" == "1" && -z "${APP_VERSION}" && -f "${APP_BUNDLE}/Contents/Info.plist" ]]; then
     APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_BUNDLE}/Contents/Info.plist" 2>/dev/null || true)"
 fi
-APP_VERSION="${APP_VERSION:-1.0.5}"
+APP_VERSION="${APP_VERSION:-1.0.6}"
 CLEAN_VERSION="${APP_VERSION#v}"
 if [[ -z "${CLEAN_VERSION}" ]]; then
     echo "Error: Invalid version '${APP_VERSION}'" >&2

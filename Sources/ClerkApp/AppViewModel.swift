@@ -5,25 +5,49 @@ import ClerkWorkerKit
 import Foundation
 import Observation
 
-public enum AppStatus: Equatable, Sendable {
+public enum AppErrorScope: Equatable, Sendable {
+    case voiceMemos
+    case ai
+    case push
+    case general
+}
+
+public enum VoiceMemosSyncStatus: Equatable, Sendable {
     case idle
     case paused
     case processing
     case permissionRequired
     case error(String)
+}
+
+public enum AppStatus: Equatable, Sendable {
+    case idle
+    case paused
+    case processing
+    case permissionRequired
+    case error(AppErrorScope, String)
 
     public var label: String {
         switch self {
         case .idle:
-            return "监听中"
+            return "语音备忘录 · 自动同步"
         case .paused:
-            return "已暂停"
+            return "自动同步已暂停"
         case .processing:
             return "处理中"
         case .permissionRequired:
             return "需要完全磁盘访问权限"
-        case let .error(message):
-            return "错误: \(message)"
+        case let .error(scope, message):
+            switch scope {
+            case .voiceMemos:
+                return "语音备忘录异常: \(message)"
+            case .ai:
+                return "AI 纪要异常: \(message)"
+            case .push:
+                return "推送异常: \(message)"
+            case .general:
+                return "处理异常: \(message)"
+            }
         }
     }
 
@@ -57,7 +81,7 @@ public enum MainSection: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .recordings: return "我的录音"
         case .general: return "通用"
         case .modelsAudio: return "本地模型"
-        case .remoteAI: return "AI 总结"
+        case .remoteAI: return "AI 纪要"
         case .push: return "推送配置"
         }
     }
@@ -86,7 +110,7 @@ public enum RecordingDeletionMode: Sendable {
 }
 
 public enum MarkdownPreviewTab: String, CaseIterable, Identifiable, Sendable {
-    case summary = "会议总结"
+    case summary = "会议纪要"
     case dialogue = "对话实录"
 
     public var id: String { rawValue }
@@ -324,8 +348,9 @@ public final class AppViewModel {
 
     public struct InlineToast: Equatable, Identifiable {
         public enum Action: Equatable {
-            case pushToFeishu(recordingID: String)
+            case pushToExternal(recordingID: String)
             case openFeishuDoc(recordingID: String)
+            case revealLocalExport(recordingID: String)
         }
 
         public let id = UUID()
@@ -355,10 +380,50 @@ public final class AppViewModel {
         return hasCompleteAICredentials
     }
 
+    public var feishuArchiveTargetParseResult: FeishuArchiveTargetParseResult {
+        FeishuSetupHelper.parseArchiveTarget(from: config.feishu.rootFolderToken)
+    }
+
+    public var feishuArchiveTargetValidationError: String? {
+        if case let .invalid(reason) = feishuArchiveTargetParseResult {
+            return reason
+        }
+        return nil
+    }
+
     public var isFeishuConfiguredForPush: Bool {
         guard config.feishu.enabled else { return false }
         return !config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            !feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            feishuArchiveTargetValidationError == nil
+    }
+
+    public var localDirectoryPushValidationError: String? {
+        LocalDirectoryArchive.validateTargetPath(
+            config.localDirectoryPush.directoryPath,
+            againstArchiveRoot: config.localArchiveDirectory
+        )
+    }
+
+    public var isLocalDirectoryConfiguredForPush: Bool {
+        config.localDirectoryPush.enabled && localDirectoryPushValidationError == nil
+    }
+
+    public func isPushProviderConfigured(_ provider: PushProvider) -> Bool {
+        switch provider {
+        case .feishu:
+            return isFeishuConfiguredForPush
+        case .localDirectory:
+            return isLocalDirectoryConfiguredForPush
+        }
+    }
+
+    public var configuredPushProviders: [PushProvider] {
+        PushProvider.allCases.filter { isPushProviderConfigured($0) }
+    }
+
+    public var hasAnyConfiguredPushProvider: Bool {
+        !configuredPushProviders.isEmpty
     }
 
     public var modelStatus: WorkerModelStatus = WorkerModelStatus(ready: false, models: [:])
@@ -379,6 +444,10 @@ public final class AppViewModel {
     }
 
     public var lastError: String?
+    public var lastErrorScope: AppErrorScope?
+    public var voiceMemosError: String?
+    public var aiRuntimeError: String?
+    public var pushRuntimeError: String?
 
     public var isTestingAI: Bool = false
     public var aiTestResult: String?
@@ -577,7 +646,18 @@ public final class AppViewModel {
         )
         guard config.ai.localAgent.provider == provider else { return }
         localAgentModelCatalog = catalog
+        let hadUnsavedBeforeClamp = hasUnsavedSettingsChanges
+        let wasVerifiedBeforeClamp = isLocalAgentConnectionVerified
+        let previousEffort = config.ai.localAgent.reasoningEffort
         clampUnsupportedLocalAgentEffortIfNeeded()
+        if config.ai.localAgent.reasoningEffort != previousEffort {
+            if wasVerifiedBeforeClamp && localAgentDetectedPath != nil {
+                verifiedLocalAgentSignature = currentLocalAgentSignature
+            }
+            if !hadUnsavedBeforeClamp {
+                savedSettingsSnapshot = currentSettingsSnapshot
+            }
+        }
     }
 
     public func selectLocalAgentModel(id: String?, followCLIDefault: Bool) {
@@ -609,7 +689,7 @@ public final class AppViewModel {
 
     public var effectiveAIModeLabel: String {
         if isAISummaryEnabled {
-            return "AI 总结已就绪"
+            return "AI 纪要已就绪"
         }
         if isAIConnectionVerified && config.localOnlyMode {
             return "仅本地模式（AI 已关闭）"
@@ -617,13 +697,19 @@ public final class AppViewModel {
         return "AI 未配置（当前仅本地）"
     }
 
-    public func refreshLocalAgentDetection() async {
+    public func refreshLocalAgentDetection(includeModelCatalog: Bool = true) async {
         isDetectingLocalAgent = true
         defer { isDetectingLocalAgent = false }
+        let requestedProvider = config.ai.localAgent.provider
+        let requestedCustomPath = config.ai.localAgent.customBinaryPath
         let detection = await LocalAgentBinaryResolver.detect(
-            provider: config.ai.localAgent.provider,
-            customPath: config.ai.localAgent.customBinaryPath
+            provider: requestedProvider,
+            customPath: requestedCustomPath
         )
+        guard config.ai.localAgent.provider == requestedProvider,
+              config.ai.localAgent.customBinaryPath == requestedCustomPath else {
+            return
+        }
         localAgentDetectedPath = detection.executablePath
         localAgentDetectedVersion = detection.version
         localAgentVersionOutdated = detection.isVersionOutdated
@@ -635,7 +721,7 @@ public final class AppViewModel {
             && verifiedLocalAgentSignature == nil {
             verifiedLocalAgentSignature = currentLocalAgentSignature
         }
-        if detection.executablePath != nil {
+        if includeModelCatalog && detection.executablePath != nil {
             await refreshLocalAgentModels()
         }
     }
@@ -734,6 +820,22 @@ public final class AppViewModel {
         focusFailedRecordingsRequestID &+= 1
     }
 
+    public var voiceMemosSyncStatus: VoiceMemosSyncStatus {
+        if !hasFullDiskAccess {
+            return .permissionRequired
+        }
+        if activeProgress != nil {
+            return .processing
+        }
+        if isPaused {
+            return .paused
+        }
+        if let voiceMemosError, !voiceMemosError.isEmpty {
+            return .error(voiceMemosError)
+        }
+        return .idle
+    }
+
     public var appStatus: AppStatus {
         if !hasFullDiskAccess {
             return .permissionRequired
@@ -745,9 +847,49 @@ public final class AppViewModel {
             return .paused
         }
         if let lastError, !lastError.isEmpty {
-            return .error(lastError)
+            return .error(lastErrorScope ?? .general, lastError)
         }
         return .idle
+    }
+
+    private func recordError(_ message: String, scope: AppErrorScope) {
+        lastError = message
+        lastErrorScope = scope
+        switch scope {
+        case .voiceMemos:
+            voiceMemosError = message
+        case .ai:
+            aiRuntimeError = message
+        case .push:
+            pushRuntimeError = message
+        case .general:
+            break
+        }
+    }
+
+    private func clearError(scope: AppErrorScope) {
+        switch scope {
+        case .voiceMemos:
+            voiceMemosError = nil
+        case .ai:
+            aiRuntimeError = nil
+        case .push:
+            pushRuntimeError = nil
+        case .general:
+            break
+        }
+        if lastErrorScope == scope {
+            lastError = nil
+            lastErrorScope = nil
+        }
+    }
+
+    private func clearAllRuntimeErrors() {
+        lastError = nil
+        lastErrorScope = nil
+        voiceMemosError = nil
+        aiRuntimeError = nil
+        pushRuntimeError = nil
     }
 
     private let configStore = ClerkConfigStore()
@@ -765,6 +907,8 @@ public final class AppViewModel {
     private var coordinator: PipelineCoordinator?
 
     private var progressTask: Task<Void, Never>?
+    private var backgroundLocalAgentTask: Task<Void, Never>?
+    private var backgroundWatchingTask: Task<Void, Never>?
     private var pendingSaveTask: Task<Void, Never>?
     private var saveStatusResetTask: Task<Void, Never>?
     private var scanFeedbackResetTask: Task<Void, Never>?
@@ -784,7 +928,7 @@ public final class AppViewModel {
             config = try await configStore.load()
             config.launchAtLogin = loginItemManager.isEnabled
         } catch {
-            lastError = "加载配置失败: \(error.localizedDescription)"
+            recordError("加载配置失败: \(error.localizedDescription)", scope: .general)
         }
 
         var loadedAIKeys: [AIProviderPreset: String] = [:]
@@ -817,7 +961,10 @@ public final class AppViewModel {
         }
         verifiedAIConnectionSignatures = rebuiltVerifiedSignatures
         config.ai.syncCurrentProviderProfile(isVerified: isRemoteAIConnectionVerified)
-        await refreshLocalAgentDetection()
+        localAgentDetectedPath = LocalAgentBinaryResolver.resolveExecutablePath(
+            for: config.ai.localAgent.provider,
+            customPath: config.ai.localAgent.customBinaryPath
+        )
         if config.ai.localAgent.isConnectionVerified && localAgentDetectedPath != nil {
             verifiedLocalAgentSignature = currentLocalAgentSignature
         }
@@ -826,7 +973,7 @@ public final class AppViewModel {
         do {
             stateStore = try SQLiteStateStore()
         } catch {
-            lastError = "初始化数据库失败: \(error.localizedDescription)"
+            recordError("初始化数据库失败: \(error.localizedDescription)", scope: .general)
             return
         }
 
@@ -860,17 +1007,35 @@ public final class AppViewModel {
             await initializeBaselineIfNeeded()
         }
 
-        if !needsOnboarding {
-            try? await coordinator?.recoverAndStart()
-            if !isPaused {
-                await startWatching()
+        await refreshRecordings()
+        hasFinishedInitialBootstrap = true
+
+        if config.ai.executionMode == .localAgent {
+            backgroundLocalAgentTask?.cancel()
+            backgroundLocalAgentTask = Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                await self.refreshLocalAgentDetection(includeModelCatalog: true)
             }
         }
 
-        await refreshRecordings()
+        if !needsOnboarding {
+            backgroundWatchingTask?.cancel()
+            backgroundWatchingTask = Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                try? await self.coordinator?.recoverAndStart()
+                guard !Task.isCancelled else { return }
+                if !self.isPaused {
+                    await self.startWatching()
+                }
+            }
+        }
     }
 
     public func shutdown() async {
+        backgroundLocalAgentTask?.cancel()
+        backgroundLocalAgentTask = nil
+        backgroundWatchingTask?.cancel()
+        backgroundWatchingTask = nil
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
         saveStatusResetTask?.cancel()
@@ -890,7 +1055,7 @@ public final class AppViewModel {
         let granted = permissionManager.hasFullDiskAccess()
         hasFullDiskAccess = granted
         if granted {
-            lastError = nil
+            clearError(scope: .voiceMemos)
             if !baselineInitialized {
                 await initializeBaselineIfNeeded()
             }
@@ -916,9 +1081,10 @@ public final class AppViewModel {
             baselineCount = max(insertedCount, totalIgnored)
             baselineInitialized = true
             try? await stateStore?.setAppState(key: Self.baselineIgnoredCountKey, value: String(baselineCount))
+            clearError(scope: .voiceMemos)
             await refreshRecordings()
         } catch {
-            lastError = "建立历史水位线失败: \(error.localizedDescription)"
+            recordError("建立历史水位线失败: \(error.localizedDescription)", scope: .voiceMemos)
         }
     }
 
@@ -946,20 +1112,31 @@ public final class AppViewModel {
             }
         }
         do {
-            try await source.startWatching { [weak self] event in
+            let initialReport = try await source.startWatchingWithInitialReport { [weak self] event in
                 Task { @MainActor [weak self] in
                     await self?.handleAudioSourceEvent(event)
                 }
             }
             isWatching = true
             isPaused = false
-            lastError = nil
+            clearError(scope: .voiceMemos)
             if triggerReconcile && baselineInitialized {
-                await reconcileVoiceMemosSnapshot(isManual: false)
+                if let initialReport {
+                    if !isRescanning {
+                        isRescanning = true
+                        _ = await reconcileScanReport(initialReport)
+                        isRescanning = false
+                        if needsFollowUpRescan {
+                            await reconcileVoiceMemosSnapshot(isManual: false)
+                        }
+                    } else {
+                        needsFollowUpRescan = true
+                    }
+                }
             }
         } catch {
             isWatching = false
-            lastError = "启动目录监听失败: \(error.localizedDescription)"
+            recordError("启动语音备忘录自动同步失败: \(error.localizedDescription)", scope: .voiceMemos)
         }
     }
 
@@ -1004,7 +1181,7 @@ public final class AppViewModel {
     }
 
     public func handleForegroundRescan() async {
-        guard hasFullDiskAccess, !needsOnboarding, !isPaused else { return }
+        guard hasFinishedInitialBootstrap, hasFullDiskAccess, !needsOnboarding, !isPaused, isWatching else { return }
         await reconcileVoiceMemosSnapshot(isManual: false)
     }
 
@@ -1036,29 +1213,10 @@ public final class AppViewModel {
             do {
                 let report = try await source.rescanWithReport(emitEvents: false)
                 latestReport = report
-                applyScanReport(report)
-
-                for audio in report.discovered {
-                    if let title = audio.title {
-                        _ = try? await stateStore?.updateTitleIfImproved(
-                            sourcePath: audio.fileURL.path,
-                            sourceID: audio.sourceID,
-                            newTitle: title
-                        )
-                    }
-                    if !audio.isDeleted {
-                        if (try? await coordinator?.enqueue(audio)) != nil {
-                            totalNewlyEnqueued += 1
-                        }
-                    }
-                }
+                clearError(scope: .voiceMemos)
+                totalNewlyEnqueued += await reconcileScanReport(report)
             } catch {
-                lastError = "扫描语音备忘录失败: \(error.localizedDescription)"
-            }
-
-            await refreshRecordings()
-            if let latestReport {
-                pendingCloudRecordings = filterPendingCloudRecordings(latestReport.cloudPending)
+                recordError("扫描语音备忘录失败: \(error.localizedDescription)", scope: .voiceMemos)
             }
         } while needsFollowUpRescan
 
@@ -1074,6 +1232,30 @@ public final class AppViewModel {
                 setTemporaryScanFeedback("已是最新（本地共 \(latestReport.activeDiscoveredCount) 条音频，扫描于 \(timeText)）")
             }
         }
+    }
+
+    private func reconcileScanReport(_ report: VoiceMemosScanReport) async -> Int {
+        applyScanReport(report)
+
+        var newlyEnqueued = 0
+        for audio in report.discovered {
+            if let title = audio.title {
+                _ = try? await stateStore?.updateTitleIfImproved(
+                    sourcePath: audio.fileURL.path,
+                    sourceID: audio.sourceID,
+                    newTitle: title
+                )
+            }
+            if !audio.isDeleted {
+                if (try? await coordinator?.enqueue(audio)) != nil {
+                    newlyEnqueued += 1
+                }
+            }
+        }
+
+        await refreshRecordings()
+        pendingCloudRecordings = filterPendingCloudRecordings(report.cloudPending)
+        return newlyEnqueued
     }
 
     private func setTemporaryScanFeedback(_ message: String) {
@@ -1131,32 +1313,41 @@ public final class AppViewModel {
             allRecordings = visibleRecords
             recentRecordings = Array(visibleRecords.filter { $0.status != .ignoredExisting }.prefix(10))
 
+            let nonIgnoredRecords = visibleRecords.filter { $0.status != .ignoredExisting }
             var deliveryMap: [String: [DeliveryRecord]] = [:]
-            var summaryAvailabilityMap: [String: Bool] = [:]
-            let artifactDecoder = JSONDecoder()
-            for record in visibleRecords where record.status != .ignoredExisting {
+            for record in nonIgnoredRecords {
                 let deliveries = (try? await stateStore.deliveries(forRecordingID: record.id)) ?? []
                 deliveryMap[record.id] = deliveries
-
-                if let mdPath = record.localMarkdownPath, !mdPath.isEmpty,
-                   !LocalMarkdownArchive.isDialogueFilePath(mdPath) {
-                    if let artifactPath = record.artifactJSONPath,
-                       !artifactPath.isEmpty,
-                       let data = try? Data(contentsOf: URL(fileURLWithPath: artifactPath)),
-                       let artifact = try? artifactDecoder.decode(MeetingArtifact.self, from: data) {
-                        summaryAvailabilityMap[record.id] = artifact.hasAISummary
-                    } else {
-                        summaryAvailabilityMap[record.id] = true
-                    }
-                } else {
-                    summaryAvailabilityMap[record.id] = false
-                }
             }
+            let summaryAvailabilityMap = await Task.detached(priority: .userInitiated) {
+                Self.computeSummaryAvailability(for: nonIgnoredRecords)
+            }.value
             deliveriesByRecordingID = deliveryMap
             aiSummaryAvailableByRecordingID = summaryAvailabilityMap
         } catch {
-            lastError = "读取录音记录失败: \(error.localizedDescription)"
+            recordError("读取录音记录失败: \(error.localizedDescription)", scope: .general)
         }
+    }
+
+    private nonisolated static func computeSummaryAvailability(for records: [RecordingRecord]) -> [String: Bool] {
+        var summaryAvailabilityMap: [String: Bool] = [:]
+        let artifactDecoder = JSONDecoder()
+        for record in records {
+            if let mdPath = record.localMarkdownPath, !mdPath.isEmpty,
+               !LocalMarkdownArchive.isDialogueFilePath(mdPath) {
+                if let artifactPath = record.artifactJSONPath,
+                   !artifactPath.isEmpty,
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: artifactPath)),
+                   let artifact = try? artifactDecoder.decode(MeetingArtifact.self, from: data) {
+                    summaryAvailabilityMap[record.id] = artifact.hasAISummary
+                } else {
+                    summaryAvailabilityMap[record.id] = true
+                }
+            } else {
+                summaryAvailabilityMap[record.id] = false
+            }
+        }
+        return summaryAvailabilityMap
     }
 
     public func deleteRecordings(ids: [String], mode: RecordingDeletionMode) async {
@@ -1210,7 +1401,7 @@ public final class AppViewModel {
                 deletedCount += 1
                 deletedIDs.append(id)
             } catch {
-                lastError = "删除记录失败: \(error.localizedDescription)"
+                recordError("删除记录失败: \(error.localizedDescription)", scope: .general)
             }
         }
 
@@ -1264,7 +1455,7 @@ public final class AppViewModel {
                 setTemporaryScanFeedback("已重新拉取，当前没有可恢复的已隐藏录音")
             }
         } catch {
-            lastError = "重新拉取失败: \(error.localizedDescription)"
+            recordError("重新拉取失败: \(error.localizedDescription)", scope: .voiceMemos)
         }
     }
 
@@ -1272,10 +1463,10 @@ public final class AppViewModel {
         guard let coordinator else { return }
         do {
             try await coordinator.requeue(recordingID: id, forceFresh: forceFresh)
-            lastError = nil
+            clearError(scope: .general)
             await refreshRecordings()
         } catch {
-            lastError = "入队处理失败: \(error.localizedDescription)"
+            recordError("入队处理失败: \(error.localizedDescription)", scope: .general)
         }
     }
 
@@ -1283,21 +1474,21 @@ public final class AppViewModel {
         guard let coordinator else { return }
         do {
             try await coordinator.resummarize(recordingID: id)
-            lastError = nil
+            clearError(scope: .ai)
             await refreshRecordings()
         } catch {
-            lastError = "重新生成 AI 总结失败: \(error.localizedDescription)"
+            recordError("重新生成 AI 纪要失败: \(error.localizedDescription)", scope: .ai)
         }
     }
 
-    public func repushRecording(id: String) async {
+    public func repushRecording(id: String, providers: Set<PushProvider>? = nil) async {
         guard let coordinator else { return }
         do {
-            try await coordinator.repush(recordingID: id)
-            lastError = nil
+            try await coordinator.repush(recordingID: id, providers: providers)
+            clearError(scope: .push)
             await refreshRecordings()
         } catch {
-            lastError = "重新推送失败: \(error.localizedDescription)"
+            recordError("重新推送失败: \(error.localizedDescription)", scope: .push)
         }
     }
 
@@ -1389,6 +1580,23 @@ public final class AppViewModel {
         let url = URL(fileURLWithPath: path.isEmpty ? ClerkPaths.defaultArchiveDirectory.path : path, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
+    }
+
+    public func openLocalDirectoryPushFolder() {
+        let rawPath = config.localDirectoryPush.directoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else { return }
+        if let validationError = LocalDirectoryArchive.validateTargetPath(rawPath, againstArchiveRoot: config.localArchiveDirectory) {
+            recordError(validationError, scope: .push)
+            return
+        }
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(url)
+        } catch {
+            recordError("无法打开目标目录: \(error.localizedDescription)", scope: .push)
+        }
     }
 
     public func openDebugDirectory() {
@@ -1501,7 +1709,7 @@ public final class AppViewModel {
     }
 
     public func dismissError() {
-        lastError = nil
+        clearAllRuntimeErrors()
     }
 
     public func deliveries(for recordingID: String) -> [DeliveryRecord] {
@@ -1512,10 +1720,25 @@ public final class AppViewModel {
         deliveriesByRecordingID[recordingID]?
             .first(where: { delivery in
                 guard delivery.channelType == .archive,
-                      delivery.channelID != "local_markdown",
+                      delivery.channelID == "feishu_doc",
                       delivery.status == .success,
                       let url = delivery.externalURL?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !url.isEmpty else {
+                    return false
+                }
+                return true
+            })?
+            .externalURL
+    }
+
+    public func exportedLocalFilePath(for recordingID: String) -> String? {
+        deliveriesByRecordingID[recordingID]?
+            .first(where: { delivery in
+                guard delivery.channelType == .archive,
+                      delivery.channelID == LocalDirectoryArchive.channelID,
+                      delivery.status == .success,
+                      let path = delivery.externalURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !path.isEmpty else {
                     return false
                 }
                 return true
@@ -1608,7 +1831,13 @@ public final class AppViewModel {
                 }
             }
 
-            lastError = nil
+            if lastErrorScope == .general {
+                lastError = nil
+                lastErrorScope = nil
+            }
+            if signature != lastPipelineSignature {
+                clearError(scope: .push)
+            }
             saveStatus = .saved
             saveStatusResetTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(2))
@@ -1620,7 +1849,7 @@ public final class AppViewModel {
             return true
         } catch {
             let message = "保存设置失败: \(error.localizedDescription)"
-            lastError = message
+            recordError(message, scope: .general)
             saveStatus = .failed(error.localizedDescription)
             return false
         }
@@ -1629,13 +1858,14 @@ public final class AppViewModel {
     private func currentPipelineSignature() -> String {
         [
             config.localArchiveDirectory,
-            config.activePushProvider?.rawValue ?? "none",
             String(config.feishu.enabled),
             config.feishu.appID,
             feishuAppSecret,
             config.feishu.rootFolderToken,
             config.feishu.receiveID,
             config.feishu.receiveIDType.rawValue,
+            String(config.localDirectoryPush.enabled),
+            config.localDirectoryPush.directoryPath,
             config.externalWorkerSocketPath ?? "",
             String(describing: config.workerMemoryMode),
         ].joined(separator: "|")
@@ -1650,7 +1880,7 @@ public final class AppViewModel {
 
         if config.ai.executionMode == .localAgent {
             localAgentTerminalFeedback = nil
-            await refreshLocalAgentDetection()
+            await refreshLocalAgentDetection(includeModelCatalog: false)
             guard let executablePath = localAgentDetectedPath else {
                 config.ai.localAgent.isConnectionVerified = false
                 verifiedLocalAgentSignature = nil
@@ -1674,7 +1904,7 @@ public final class AppViewModel {
                 verifiedLocalAgentSignature = currentLocalAgentSignature
                 config.localOnlyMode = false
                 let elapsedSeconds = String(format: "%.1f", Double(outcome.durationMs) / 1000.0)
-                aiTestResult = "连接成功（\(config.ai.localAgent.provider.displayName) \(versionText) · \(elapsedSeconds)s），已默认启用 AI 总结"
+                aiTestResult = "连接成功（\(config.ai.localAgent.provider.displayName) \(versionText) · \(elapsedSeconds)s），已默认启用 AI 纪要"
                 if !needsOnboarding {
                     await saveConfig()
                 }
@@ -1717,7 +1947,7 @@ public final class AppViewModel {
             aiAPIKeysByProvider[config.ai.provider] = aiAPIKey
             config.ai.syncCurrentProviderProfile(isVerified: true)
             config.localOnlyMode = false
-            aiTestResult = "连接成功，已默认启用 AI 总结"
+            aiTestResult = "连接成功，已默认启用 AI 纪要"
             if !needsOnboarding {
                 await saveConfig()
             }
@@ -1749,6 +1979,7 @@ public final class AppViewModel {
         do {
             try await notifier.sendTest()
             feishuTestResult = "测试消息发送成功"
+            clearError(scope: .push)
         } catch {
             feishuTestResult = "发送失败: \(error.localizedDescription)"
         }
@@ -1861,6 +2092,7 @@ public final class AppViewModel {
             )
             config.feishu.rootFolderToken = result.folderToken
             feishuCreatedFolderURL = result.folderURL
+            clearError(scope: .push)
             autoSaveNow()
 
             let actionText = result.createdNew ? "已创建「\(result.folderName)」目录" : "已关联现有「\(result.folderName)」目录"
@@ -1930,7 +2162,7 @@ public final class AppViewModel {
                 // Keep .part file for resume
             } catch {
                 self.modelErrors[spec.id] = error.localizedDescription
-                self.lastError = "模型下载失败 (\(spec.name)): \(error.localizedDescription)"
+                self.recordError("模型下载失败 (\(spec.name)): \(error.localizedDescription)", scope: .general)
             }
         }
         activeDownloadTasks[spec.id] = task
@@ -1952,7 +2184,7 @@ public final class AppViewModel {
             await refreshModelStatus()
         } catch {
             modelErrors[spec.id] = error.localizedDescription
-            lastError = "模型导入失败 (\(spec.name)): \(error.localizedDescription)"
+            recordError("模型导入失败 (\(spec.name)): \(error.localizedDescription)", scope: .general)
         }
     }
 
@@ -2020,8 +2252,9 @@ public final class AppViewModel {
             "AI Base URL: \(config.ai.baseURL)",
             "AI Model: \(config.ai.model)",
             "AI API Key: \(aiAPIKey.isEmpty ? "<empty>" : "***REDACTED***")",
-            "Active Push Provider: \(config.activePushProvider?.rawValue ?? "none")",
+            "Enabled Push Providers: \(config.enabledPushProviders.map(\.rawValue).joined(separator: ", "))",
             "Feishu Enabled: \(config.feishu.enabled)",
+            "Local Directory Push Enabled: \(config.localDirectoryPush.enabled)",
             "Feishu App ID: \(config.feishu.appID.isEmpty ? "<empty>" : redactToken(config.feishu.appID))",
             "Feishu App Secret: \(feishuAppSecret.isEmpty ? "<empty>" : "***REDACTED***")",
             "Feishu Root Folder: \(config.feishu.rootFolderToken.isEmpty ? "<empty>" : redactToken(config.feishu.rootFolderToken))",
@@ -2100,34 +2333,38 @@ public final class AppViewModel {
         var notifiers: [any Notifier] = []
 
         let feishuSecret = feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch config.activePushProvider {
-        case .feishu:
-            if !config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               !feishuSecret.isEmpty {
-                let authClient = FeishuAuthClient(appID: config.feishu.appID, appSecret: feishuSecret)
-                let folderToken = FeishuSetupHelper.extractFolderToken(from: config.feishu.rootFolderToken)
-                if !folderToken.isEmpty {
-                    archives.append(FeishuDocArchive(
-                        authClient: authClient,
-                        rootFolderToken: folderToken,
-                        cacheLookup: { key in
-                            try? await stateStore.getAppState(key: key)
-                        },
-                        cacheStore: { key, value in
-                            try? await stateStore.setAppState(key: key, value: value)
-                        }
-                    ))
-                }
-                if !config.feishu.receiveID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    notifiers.append(FeishuBotCardNotifier(
-                        authClient: authClient,
-                        receiveID: config.feishu.receiveID,
-                        receiveIDType: config.feishu.receiveIDType
-                    ))
-                }
+        if config.feishu.enabled,
+           !config.feishu.appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !feishuSecret.isEmpty {
+            let authClient = FeishuAuthClient(appID: config.feishu.appID, appSecret: feishuSecret)
+            let folderToken = FeishuSetupHelper.normalizeArchiveTargetInput(config.feishu.rootFolderToken)
+            if !folderToken.isEmpty {
+                archives.append(FeishuDocArchive(
+                    authClient: authClient,
+                    rootFolderToken: folderToken,
+                    cacheLookup: { key in
+                        try? await stateStore.getAppState(key: key)
+                    },
+                    cacheStore: { key, value in
+                        try? await stateStore.setAppState(key: key, value: value)
+                    }
+                ))
             }
-        case nil:
-            break
+            if !config.feishu.receiveID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                notifiers.append(FeishuBotCardNotifier(
+                    authClient: authClient,
+                    receiveID: config.feishu.receiveID,
+                    receiveIDType: config.feishu.receiveIDType
+                ))
+            }
+        }
+
+        if config.localDirectoryPush.enabled,
+           !config.localDirectoryPush.directoryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            archives.append(LocalDirectoryArchive(
+                targetDirectoryPath: config.localDirectoryPush.directoryPath,
+                excludedArchiveRootPath: config.localArchiveDirectory
+            ))
         }
 
         let stabilizer = fileStabilizer
@@ -2169,7 +2406,18 @@ public final class AppViewModel {
             if activeProgress?.recordingID == snapshot.recordingID {
                 activeProgress = nil
             }
-            lastError = nil
+            switch snapshot.notice {
+            case .resummarizedLocalOnly:
+                clearError(scope: .ai)
+            case .repushed, .repushedProviders:
+                clearError(scope: .push)
+            case .restoredPrevious:
+                break
+            case nil:
+                clearError(scope: .ai)
+                clearError(scope: .push)
+                clearError(scope: .general)
+            }
             await refreshRecordings()
             if let notice = snapshot.notice {
                 switch notice {
@@ -2178,16 +2426,43 @@ public final class AppViewModel {
                     showPopoverNotice("已取消，原结果未受影响")
                 case .resummarizedLocalOnly:
                     showToast(
-                        "总结已更新，未自动推送",
-                        action: isFeishuConfiguredForPush ? .pushToFeishu(recordingID: snapshot.recordingID) : nil,
+                        "纪要已更新，未自动推送",
+                        action: hasAnyConfiguredPushProvider ? .pushToExternal(recordingID: snapshot.recordingID) : nil,
                         durationSeconds: 4.5
                     )
                 case .repushed:
-                    showToast(
-                        "已推送到飞书",
-                        action: pushDocURL(for: snapshot.recordingID) != nil ? .openFeishuDoc(recordingID: snapshot.recordingID) : nil,
-                        durationSeconds: 4.0
-                    )
+                    let configured = configuredPushProviders
+                    if configured == [.localDirectory] {
+                        showToast(
+                            "已导出到本地目录",
+                            action: exportedLocalFilePath(for: snapshot.recordingID) != nil ? .revealLocalExport(recordingID: snapshot.recordingID) : nil,
+                            durationSeconds: 4.0
+                        )
+                    } else if configured == [.feishu] {
+                        showToast(
+                            "已推送到飞书",
+                            action: pushDocURL(for: snapshot.recordingID) != nil ? .openFeishuDoc(recordingID: snapshot.recordingID) : nil,
+                            durationSeconds: 4.0
+                        )
+                    } else {
+                        showToast("已完成推送", durationSeconds: 4.0)
+                    }
+                case let .repushedProviders(providers):
+                    if providers == [.feishu] {
+                        showToast(
+                            "已推送到飞书",
+                            action: pushDocURL(for: snapshot.recordingID) != nil ? .openFeishuDoc(recordingID: snapshot.recordingID) : nil,
+                            durationSeconds: 4.0
+                        )
+                    } else if providers == [.localDirectory] {
+                        showToast(
+                            "已导出到本地目录",
+                            action: exportedLocalFilePath(for: snapshot.recordingID) != nil ? .revealLocalExport(recordingID: snapshot.recordingID) : nil,
+                            durationSeconds: 4.0
+                        )
+                    } else {
+                        showToast("已完成推送", durationSeconds: 4.0)
+                    }
                 }
             }
             if pendingPipelineRebuild {
@@ -2207,7 +2482,17 @@ public final class AppViewModel {
             if activeProgress?.recordingID == snapshot.recordingID {
                 activeProgress = nil
             }
-            lastError = snapshot.message ?? "处理失败"
+            let message = snapshot.message ?? "处理失败"
+            let scope: AppErrorScope
+            switch snapshot.failedStage {
+            case .archiving, .notifying:
+                scope = .push
+            case .summarizing:
+                scope = .ai
+            default:
+                scope = .general
+            }
+            recordError(message, scope: scope)
             await refreshRecordings()
             if pendingPipelineRebuild {
                 pendingPipelineRebuild = false

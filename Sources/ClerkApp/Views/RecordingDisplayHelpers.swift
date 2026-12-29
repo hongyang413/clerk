@@ -5,7 +5,7 @@ import SwiftUI
 enum RecordingDisplay {
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateFormat = "MM-dd HH:mm"
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter
     }()
 
@@ -72,6 +72,7 @@ enum RecordingDisplay {
     static func deliveryChannelLabel(_ channelID: String) -> String {
         switch channelID {
         case "local_markdown": return "本地"
+        case LocalDirectoryArchive.channelID: return "本地目录"
         case "feishu_doc": return "飞书文档"
         case "feishu_bot_card": return "飞书消息"
         case "feishu_webhook": return "飞书 Webhook"
@@ -81,6 +82,10 @@ enum RecordingDisplay {
 
     static func formatDate(_ date: Date) -> String {
         dateFormatter.string(from: date)
+    }
+
+    static func formatCardDate(_ date: Date) -> String {
+        RecordingTimeOrganization.formatCardDateWithWeekday(date)
     }
 
     static func formatDuration(_ seconds: Double?) -> String {

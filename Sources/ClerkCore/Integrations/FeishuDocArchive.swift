@@ -40,39 +40,76 @@ public final class FeishuDocArchive: ArchiveTarget, Sendable {
     }
 
     public func validateConfig() async throws {
-        let trimmed = rootFolderToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw IntegrationError.invalidConfiguration("Feishu root folder_token is empty")
-        }
+        _ = try resolvedArchiveTarget()
         _ = try await authClient.tenantAccessToken()
     }
 
+    private func resolvedArchiveTarget() throws -> FeishuArchiveTarget {
+        switch FeishuSetupHelper.parseArchiveTarget(from: rootFolderToken) {
+        case .empty:
+            throw IntegrationError.invalidConfiguration("飞书归档目录未配置，请一键创建目录或粘贴云盘文件夹 / 知识库节点链接")
+        case let .invalid(reason):
+            throw IntegrationError.invalidConfiguration(reason)
+        case let .valid(target):
+            return target
+        }
+    }
+
     public func archive(artifact: MeetingArtifact) async throws -> ArchiveRecord {
-        try await validateConfig()
+        let target = try resolvedArchiveTarget()
+        _ = try await authClient.tenantAccessToken()
 
         let monthName = formatDate(artifact.recordedAt, format: "yyyy-MM")
-        let monthFolderToken = try await resolveOrCreateMonthFolder(monthName: monthName)
-
         let docTitle = RecordingTitleHelper.preferredDocumentTitle(
             summaryTitle: artifact.title,
             sourceTitle: artifact.sourceTitle,
             recordedAt: artifact.recordedAt,
             timeZone: timeZone
         )
-        let documentID = try await createDocument(folderToken: monthFolderToken, title: docTitle)
 
-        try await writeArtifactBlocks(documentID: documentID, artifact: artifact)
+        switch target {
+        case let .driveFolder(folderToken, parsedWebBaseURL):
+            let monthFolderToken = try await resolveOrCreateMonthFolder(
+                monthName: monthName,
+                rootFolderToken: folderToken
+            )
+            let documentID = try await createDocument(folderToken: monthFolderToken, title: docTitle)
+            try await writeArtifactBlocks(documentID: documentID, artifact: artifact)
+            let effectiveWebBase = parsedWebBaseURL ?? docWebBaseURL
+            let docURL = effectiveWebBase.appendingPathComponent("docx/\(documentID)").absoluteString
+            return ArchiveRecord(
+                targetID: id,
+                title: docTitle,
+                location: docURL,
+                externalID: documentID
+            )
 
-        let docURL = docWebBaseURL.appendingPathComponent("docx/\(documentID)").absoluteString
-        return ArchiveRecord(
-            targetID: id,
-            title: docTitle,
-            location: docURL,
-            externalID: documentID
-        )
+        case let .wikiNode(rootNodeToken, parsedWebBaseURL):
+            let (spaceID, monthNodeToken) = try await resolveOrCreateWikiMonthNode(
+                rootNodeToken: rootNodeToken,
+                monthName: monthName
+            )
+            let createdNode = try await createWikiNode(
+                spaceID: spaceID,
+                parentNodeToken: monthNodeToken,
+                title: docTitle
+            )
+            guard !createdNode.objToken.isEmpty, !createdNode.nodeToken.isEmpty else {
+                throw IntegrationError.emptyResponse("创建飞书知识库文档节点返回空 token")
+            }
+            try await writeArtifactBlocks(documentID: createdNode.objToken, artifact: artifact)
+            let effectiveWebBase = parsedWebBaseURL ?? docWebBaseURL
+            let docURL = effectiveWebBase.appendingPathComponent("wiki/\(createdNode.nodeToken)").absoluteString
+            return ArchiveRecord(
+                targetID: id,
+                title: docTitle,
+                location: docURL,
+                externalID: createdNode.objToken
+            )
+        }
     }
 
-    private func resolveOrCreateMonthFolder(monthName: String) async throws -> String {
+    private func resolveOrCreateMonthFolder(monthName: String, rootFolderToken: String) async throws -> String {
         let trimmedRoot = rootFolderToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let cacheKey = "feishu_month_folder:\(trimmedRoot):\(monthName)"
 
@@ -88,6 +125,140 @@ public final class FeishuDocArchive: ArchiveTarget, Sendable {
         let created = try await createSubfolder(named: monthName, in: trimmedRoot)
         await cacheStore?(cacheKey, created)
         return created
+    }
+
+    private func resolveOrCreateWikiMonthNode(
+        rootNodeToken: String,
+        monthName: String
+    ) async throws -> (spaceID: String, monthNodeToken: String) {
+        let trimmedRoot = rootNodeToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cacheKey = "feishu_wiki_month_node:\(trimmedRoot):\(monthName)"
+
+        if let cached = await cacheLookup?(cacheKey) {
+            let parts = cached.split(separator: "|", maxSplits: 1).map(String.init)
+            if parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty {
+                return (spaceID: parts[0], monthNodeToken: parts[1])
+            }
+        }
+
+        let rootNode = try await getWikiNode(token: trimmedRoot)
+        let spaceID = rootNode.spaceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spaceID.isEmpty else {
+            throw IntegrationError.emptyResponse("获取飞书知识库节点返回空 space_id")
+        }
+        let parentNodeToken = rootNode.nodeToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? trimmedRoot
+            : rootNode.nodeToken.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let monthNodeToken: String
+        if let existing = try await findWikiChildNode(
+            named: monthName,
+            spaceID: spaceID,
+            parentNodeToken: parentNodeToken
+        ) {
+            monthNodeToken = existing
+        } else {
+            let created = try await createWikiNode(
+                spaceID: spaceID,
+                parentNodeToken: parentNodeToken,
+                title: monthName
+            )
+            guard !created.nodeToken.isEmpty else {
+                throw IntegrationError.emptyResponse("创建飞书知识库月份节点返回空 node_token")
+            }
+            monthNodeToken = created.nodeToken
+        }
+
+        await cacheStore?(cacheKey, "\(spaceID)|\(monthNodeToken)")
+        return (spaceID: spaceID, monthNodeToken: monthNodeToken)
+    }
+
+    private func getWikiNode(token: String) async throws -> WikiNodePayload {
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent("open-apis/wiki/v2/spaces/get_node"),
+            resolvingAgainstBaseURL: false
+        )!
+        components.queryItems = [URLQueryItem(name: "token", value: token)]
+        let response: WikiGetNodeResponse = try await sendFeishuRequest(
+            url: components.url!,
+            method: "GET"
+        )
+        guard let node = response.data?.node else {
+            throw IntegrationError.emptyResponse("获取飞书知识库节点信息返回空 node")
+        }
+        return node
+    }
+
+    private func findWikiChildNode(
+        named name: String,
+        spaceID: String,
+        parentNodeToken: String
+    ) async throws -> String? {
+        var pageToken: String?
+        var seenPageTokens: Set<String> = []
+        var fallbackMatch: String?
+
+        repeat {
+            var components = URLComponents(
+                url: baseURL.appendingPathComponent("open-apis/wiki/v2/spaces/\(spaceID)/nodes"),
+                resolvingAgainstBaseURL: false
+            )!
+            var queryItems = [
+                URLQueryItem(name: "parent_node_token", value: parentNodeToken),
+                URLQueryItem(name: "page_size", value: "50"),
+            ]
+            if let pageToken {
+                queryItems.append(URLQueryItem(name: "page_token", value: pageToken))
+            }
+            components.queryItems = queryItems
+
+            let response: WikiListNodesResponse = try await sendFeishuRequest(
+                url: components.url!,
+                method: "GET"
+            )
+            let items = response.data?.items ?? []
+            if let docxMatch = items.first(where: { $0.title == name && $0.objType == "docx" && !$0.nodeToken.isEmpty }) {
+                return docxMatch.nodeToken
+            }
+            if fallbackMatch == nil,
+               let anyMatch = items.first(where: { $0.title == name && !$0.nodeToken.isEmpty }) {
+                fallbackMatch = anyMatch.nodeToken
+            }
+
+            if response.data?.hasMore == true,
+               let next = response.data?.pageToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !next.isEmpty,
+               seenPageTokens.insert(next).inserted {
+                pageToken = next
+            } else {
+                pageToken = nil
+            }
+        } while pageToken != nil
+
+        return fallbackMatch
+    }
+
+    private func createWikiNode(
+        spaceID: String,
+        parentNodeToken: String,
+        title: String
+    ) async throws -> WikiNodePayload {
+        let endpoint = baseURL.appendingPathComponent("open-apis/wiki/v2/spaces/\(spaceID)/nodes")
+        let body = CreateWikiNodeRequest(
+            objType: "docx",
+            nodeType: "origin",
+            parentNodeToken: parentNodeToken,
+            title: title
+        )
+        let response: WikiCreateNodeResponse = try await sendFeishuRequest(
+            url: endpoint,
+            method: "POST",
+            body: body
+        )
+        guard let node = response.data?.node else {
+            throw IntegrationError.emptyResponse("创建飞书知识库节点返回空 node")
+        }
+        return node
     }
 
     private func findSubfolder(named name: String, in parentToken: String) async throws -> String? {
@@ -331,6 +502,10 @@ public final class FeishuDocArchive: ArchiveTarget, Sendable {
                 continue
             }
             guard (200 ..< 300).contains(httpResponse.statusCode) else {
+                if let envelope = try? JSONDecoder().decode(FeishuErrorEnvelope.self, from: data),
+                   envelope.code != 0 {
+                    throw Self.friendlyAPIError(code: envelope.code, message: envelope.msg)
+                }
                 let body = String(data: data, encoding: .utf8) ?? ""
                 throw IntegrationError.httpError(statusCode: httpResponse.statusCode, body: body)
             }
@@ -348,11 +523,43 @@ public final class FeishuDocArchive: ArchiveTarget, Sendable {
                 continue
             }
             guard decoded.code == 0 else {
-                throw IntegrationError.apiError(code: decoded.code, message: decoded.msg)
+                throw Self.friendlyAPIError(code: decoded.code, message: decoded.msg)
             }
             return decoded
         }
         throw IntegrationError.networkError("Feishu API rate limit retries exhausted")
+    }
+
+    static func friendlyAPIError(code: Int, message: String) -> IntegrationError {
+        switch code {
+        case 1061002:
+            return .apiError(
+                code: code,
+                message: "飞书接口参数错误 (1061002)：请检查归档目录配置是否为有效的飞书云盘文件夹链接或知识库节点链接"
+            )
+        case 131006:
+            return .apiError(
+                code: code,
+                message: "飞书知识库无访问权限 (131006)：请在飞书开放平台开通 wiki:wiki 权限，并将应用机器人添加为该知识空间的成员或管理员（可在知识空间设置中添加含机器人的群，或在节点右上角「… → 更多 → 添加应用」）"
+            )
+        case 131002:
+            return .apiError(
+                code: code,
+                message: "飞书知识库节点不存在 (131002)：请检查知识库链接是否有效或已被删除"
+            )
+        case 99991672:
+            return .apiError(
+                code: code,
+                message: "飞书应用缺少接口权限 (99991672)：请重新复制一键导入权限 JSON 到飞书开放平台批量导入并发布应用新版本"
+            )
+        case 1061004, 91403:
+            return .apiError(
+                code: code,
+                message: "飞书云盘目录无访问权限 (\(code))：请确认应用对该文件夹有编辑权限，或改用「一键创建目录」"
+            )
+        default:
+            return .apiError(code: code, message: message)
+        }
     }
 
     private func formatDate(_ date: Date, format: String) -> String {
@@ -393,6 +600,76 @@ public final class FeishuDocArchive: ArchiveTarget, Sendable {
 private protocol FeishuAPIResponse {
     var code: Int { get }
     var msg: String { get }
+}
+
+private struct FeishuErrorEnvelope: Decodable {
+    let code: Int
+    let msg: String
+}
+
+private struct WikiNodePayload: Decodable {
+    let spaceID: String
+    let nodeToken: String
+    let objToken: String
+    let objType: String?
+    let title: String?
+
+    enum CodingKeys: String, CodingKey {
+        case spaceID = "space_id"
+        case nodeToken = "node_token"
+        case objToken = "obj_token"
+        case objType = "obj_type"
+        case title
+    }
+}
+
+private struct WikiGetNodeResponse: Decodable, FeishuAPIResponse {
+    struct DataPayload: Decodable {
+        let node: WikiNodePayload?
+    }
+    let code: Int
+    let msg: String
+    let data: DataPayload?
+}
+
+private struct WikiListNodesResponse: Decodable, FeishuAPIResponse {
+    struct DataPayload: Decodable {
+        let items: [WikiNodePayload]?
+        let hasMore: Bool?
+        let pageToken: String?
+
+        enum CodingKeys: String, CodingKey {
+            case items
+            case hasMore = "has_more"
+            case pageToken = "page_token"
+        }
+    }
+    let code: Int
+    let msg: String
+    let data: DataPayload?
+}
+
+private struct CreateWikiNodeRequest: Encodable {
+    let objType: String
+    let nodeType: String
+    let parentNodeToken: String
+    let title: String
+
+    enum CodingKeys: String, CodingKey {
+        case objType = "obj_type"
+        case nodeType = "node_type"
+        case parentNodeToken = "parent_node_token"
+        case title
+    }
+}
+
+private struct WikiCreateNodeResponse: Decodable, FeishuAPIResponse {
+    struct DataPayload: Decodable {
+        let node: WikiNodePayload?
+    }
+    let code: Int
+    let msg: String
+    let data: DataPayload?
 }
 
 private struct DriveListFilesResponse: Decodable, FeishuAPIResponse {

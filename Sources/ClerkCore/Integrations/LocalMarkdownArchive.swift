@@ -200,7 +200,11 @@ public final class LocalMarkdownArchive: ArchiveTarget, Sendable {
 
     // MARK: - Document 2: Meeting Summary
 
-    public func renderMarkdown(artifact: MeetingArtifact, dialogueFilename: String? = nil) -> String {
+    public func renderMarkdown(
+        artifact: MeetingArtifact,
+        dialogueFilename: String? = nil,
+        includeDialogueFallbackNote: Bool = true
+    ) -> String {
         let recordedAtText = formatDate(artifact.recordedAt, format: "yyyy-MM-dd HH:mm")
         let durationText = Self.formatDuration(artifact.duration)
         let categoryLabel = Self.categoryDisplayName(artifact.category)
@@ -261,41 +265,45 @@ public final class LocalMarkdownArchive: ArchiveTarget, Sendable {
         lines.append("")
         appendDecisions(artifact.decisions, to: &lines)
 
-        lines.append("")
-        lines.append("---")
-        lines.append("")
-        lines.append("## 三、主题讨论精要")
-        lines.append("")
+        let discussionTrimmed = artifact.summaryDiscussionMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasSectionBody = !discussionTrimmed.isEmpty || !artifact.organizedSections.isEmpty
 
-        if let discussion = artifact.summaryDiscussionMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !discussion.isEmpty {
-            lines.append(discussion)
+        if hasSectionBody || includeDialogueFallbackNote {
             lines.append("")
-        } else if !artifact.organizedSections.isEmpty {
-            for (index, section) in artifact.organizedSections.enumerated() {
-                let timeSuffix = section.timeRange.flatMap { trimmed -> String? in
-                    let t = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return t.isEmpty ? nil : " `[\(t)]`"
-                } ?? ""
-                lines.append("### \(index + 1). \(section.title)\(timeSuffix)")
+            lines.append("---")
+            lines.append("")
+            lines.append("## 三、主题讨论精要")
+            lines.append("")
+
+            if !discussionTrimmed.isEmpty {
+                lines.append(discussionTrimmed)
                 lines.append("")
-                for turn in section.turns {
-                    let turnTime = turn.timeRange.flatMap { trimmed -> String? in
+            } else if !artifact.organizedSections.isEmpty {
+                for (index, section) in artifact.organizedSections.enumerated() {
+                    let timeSuffix = section.timeRange.flatMap { trimmed -> String? in
                         let t = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
                         return t.isEmpty ? nil : " `[\(t)]`"
                     } ?? ""
-                    lines.append("**\(turn.speaker)**\(turnTime)：")
-                    lines.append(turn.content)
+                    lines.append("### \(index + 1). \(section.title)\(timeSuffix)")
                     lines.append("")
+                    for turn in section.turns {
+                        let turnTime = turn.timeRange.flatMap { trimmed -> String? in
+                            let t = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return t.isEmpty ? nil : " `[\(t)]`"
+                        } ?? ""
+                        lines.append("**\(turn.speaker)**\(turnTime)：")
+                        lines.append(turn.content)
+                        lines.append("")
+                    }
+                    if index < artifact.organizedSections.count - 1 {
+                        lines.append("---")
+                        lines.append("")
+                    }
                 }
-                if index < artifact.organizedSections.count - 1 {
-                    lines.append("---")
-                    lines.append("")
-                }
+            } else {
+                lines.append("（详见同目录对话实录文档）")
+                lines.append("")
             }
-        } else {
-            lines.append("（详见同目录对话实录文档）")
-            lines.append("")
         }
 
         return lines.joined(separator: "\n")

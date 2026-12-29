@@ -253,6 +253,44 @@ struct ClerkConfigStoreTests {
         #expect(disabledRoundTrip.feishu.enabled == false)
     }
 
+    @Test("Multi-channel push providers toggle independently and migrate from v1.0.5")
+    func multiChannelPushProvidersIndependentAndLegacyMigration() throws {
+        let v105JSON = """
+        {
+          "activePushProvider": "feishu",
+          "feishu": {
+            "enabled": true,
+            "appID": "cli_v105"
+          }
+        }
+        """
+        let migrated = try JSONDecoder().decode(ClerkConfig.self, from: Data(v105JSON.utf8))
+        #expect(migrated.feishu.enabled == true)
+        #expect(migrated.feishu.appID == "cli_v105")
+        #expect(migrated.localDirectoryPush.enabled == false)
+        #expect(migrated.enabledPushProviders == [.feishu])
+
+        var config = migrated
+        config.localDirectoryPush.directoryPath = "/tmp/vault/meetings"
+        config.setPushProvider(.localDirectory, enabled: true)
+        #expect(config.feishu.enabled == true)
+        #expect(config.localDirectoryPush.enabled == true)
+        #expect(config.enabledPushProviders == [.localDirectory, .feishu])
+
+        let encoded = try JSONEncoder().encode(config)
+        let roundTrip = try JSONDecoder().decode(ClerkConfig.self, from: encoded)
+        #expect(roundTrip.feishu.enabled == true)
+        #expect(roundTrip.localDirectoryPush.enabled == true)
+        #expect(roundTrip.localDirectoryPush.directoryPath == "/tmp/vault/meetings")
+        #expect(roundTrip.enabledPushProviders == [.localDirectory, .feishu])
+
+        config.setPushProvider(.feishu, enabled: false)
+        #expect(config.feishu.enabled == false)
+        #expect(config.localDirectoryPush.enabled == true)
+        #expect(config.enabledPushProviders == [.localDirectory])
+        #expect(config.activePushProvider == .localDirectory)
+    }
+
     @Test("save writes config.json with 0600 POSIX permissions")
     func saveSetsRestrictiveFilePermissions() async throws {
         let tempDir = FileManager.default.temporaryDirectory

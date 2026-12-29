@@ -237,4 +237,47 @@ struct VoiceMemosSourceTests {
         #expect(redacted.contains("Discovered Audio Files: 1 (active: 1)"))
         #expect(redacted.contains("ext=tmp"))
     }
+
+    @Test("startWatchingWithInitialReport returns initial scan report and primes knownByPath")
+    func startWatchingWithInitialReportPrimesKnownByPath() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk_voicememos_watch_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let m4aURL = tempDir.appendingPathComponent("20261229 220000-WATCH1.m4a")
+        try AudioTestHelper.writeSineWaveWAV(to: m4aURL, sampleRate: 16_000, channels: 1, durationSeconds: 0.2)
+
+        let source = VoiceMemosSource(recordingsDirectory: tempDir, periodicRescanInterval: 60)
+        actor EventRecorder {
+            var events: [AudioSourceEvent] = []
+            func append(_ event: AudioSourceEvent) {
+                events.append(event)
+            }
+            func all() -> [AudioSourceEvent] {
+                events
+            }
+        }
+        let recorder = EventRecorder()
+        let report = try await source.startWatchingWithInitialReport { event in
+            Task { await recorder.append(event) }
+        }
+        defer {
+            Task { await source.stopWatching() }
+        }
+
+        #expect(report != nil)
+        #expect(report?.discovered.count == 1)
+        #expect(report?.discovered.first?.fileURL.lastPathComponent == m4aURL.lastPathComponent)
+
+        try await source.rescan()
+        try? await Task.sleep(for: .milliseconds(50))
+        let emittedEvents = await recorder.all()
+        let discoveredEvents = emittedEvents.filter { event in
+            if case .discovered = event { return true }
+            return false
+        }
+        #expect(discoveredEvents.isEmpty)
+        await source.stopWatching()
+    }
 }

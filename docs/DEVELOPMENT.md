@@ -87,31 +87,31 @@ ls -lh dist/Clerk.app/Contents/Helpers/mlx.metallib
 
 ```sh
 # 标准环境
-bash Scripts/bundle_app.sh --dmg --version 1.0.5
+bash Scripts/bundle_app.sh --dmg --version 1.0.6
 
 # 缺少 Metal Toolchain 时（使用预编译回退）
-SWIFT_BUILD_FLAGS='--build-system native' bash Scripts/bundle_app.sh --dmg --version 1.0.5
+SWIFT_BUILD_FLAGS='--build-system native' bash Scripts/bundle_app.sh --dmg --version 1.0.6
 ```
 
 如果 `dist/Clerk.app` 已经打包好、只想跳过编译直接封装 `.dmg` 与 `.sha256`：
 
 ```sh
-bash Scripts/bundle_app.sh --dmg-only --version 1.0.5
+bash Scripts/bundle_app.sh --dmg-only --version 1.0.6
 ```
 
 产物位于：
 
-- `dist/Clerk-v1.0.5-arm64.dmg`
-- `dist/Clerk-v1.0.5-arm64.dmg.sha256`
+- `dist/Clerk-v1.0.6-arm64.dmg`
+- `dist/Clerk-v1.0.6-arm64.dmg.sha256`
 
 使用 GitHub CLI 一键发布（上传两个文件）：
 
 ```sh
-gh release create v1.0.5 \
-  dist/Clerk-v1.0.5-arm64.dmg \
-  dist/Clerk-v1.0.5-arm64.dmg.sha256 \
-  --title "v1.0.5" \
-  --notes "Clerk v1.0.5（Apple Silicon macOS 14+）。未签名构建首次打开如遇拦截请执行：xattr -cr /Applications/Clerk.app"
+gh release create v1.0.6 \
+  dist/Clerk-v1.0.6-arm64.dmg \
+  dist/Clerk-v1.0.6-arm64.dmg.sha256 \
+  --title "v1.0.6" \
+  --notes "Clerk v1.0.6（Apple Silicon macOS 14+）。未签名构建首次打开如遇拦截请执行：xattr -cr /Applications/Clerk.app"
 ```
 
 ---
