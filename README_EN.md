@@ -4,7 +4,9 @@
 
 # Clerk
 
-**iPhone / Apple Watch + Mac = Your Local AI Voice Recorder**
+**Give Mac Voice Memos an AI Brain**
+
+<sub>On-device speech recognition & speaker diarization on Apple Silicon, AI-powered transcripts & structured meeting notes, timestamped playback, and Obsidian / Feishu sync — plus seamless iCloud sync from iPhone & Apple Watch.</sub>
 
 [简体中文](README.md) | English
 
@@ -19,22 +21,22 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/preview.png" width="820" alt="Clerk Main Workspace Preview" />
+  <img src="docs/assets/before-after.png" width="820" alt="Native Mac Voice Memos vs Clerk AI Notes Comparison" />
 </p>
 
 ---
 
 ## Why Clerk
 
-Recording conversations and meetings is easy, but turning them into usable notes is still tedious—especially when it is a **low-frequency need**:
+Every Mac ships with **Voice Memos** — effortless to hit record, yet most recordings end up sitting untouched:
 
-- **Apple Voice Memos** on iPhone and Apple Watch is effortless to start, but its built-in transcription quality is limited and it produces no structured summary.
+- **Native Voice Memos only records**: its built-in transcription is limited and doesn't separate speakers, produces no takeaways or action items, makes long recordings painful to scrub, and can't sync into Obsidian or Feishu.
 - **Enterprise meeting tools (Feishu / DingTalk)** impose free-tier minute quotas and bury the workflow behind starting a meeting first.
 - Buying dedicated **AI recorder hardware** or installing yet another **subscription recorder app** for occasional recordings carries high learning and financial overhead.
 
-**Clerk takes a pragmatic route: reuse what you already own.**
+**Clerk takes a pragmatic route: skip building another recorder and give Mac Voice Memos an AI brain.**
 
-If you live in the Apple ecosystem (iPhone / Apple Watch + Mac), your devices already sync Voice Memos via **iCloud**. Clerk runs as a **Mac app** rather than a mobile app because most Apple Silicon Macs have plenty of headroom sitting idle—more than enough to run open-source speech recognition and speaker diarization locally for free and privately.
+With any **Apple Silicon Mac**, Clerk works out of the box even with **Mac alone** — harnessing idle headroom to run open-source speech recognition and speaker diarization privately on-device, then turning every recording into a clean **Dialogue Transcript** and **Meeting Summary**. And if you also use an **iPhone or Apple Watch**, enabling Apple's built-in **iCloud sync for Voice Memos** automatically funnels those recordings into the exact same Mac pipeline.
 
 The costs are completely transparent:
 
@@ -44,6 +46,10 @@ The costs are completely transparent:
 ---
 
 ## Screenshots
+
+<p align="center">
+  <img src="docs/assets/preview.png" width="820" alt="Clerk Main Workspace Preview" />
+</p>
 
 Demo output generated from an 8m56s public Chinese historical drama clip (*Ming Dynasty in 1566*):
 
@@ -63,7 +69,7 @@ Demo output generated from an 8m56s public Chinese historical drama clip (*Ming 
 
 ## Key Features
 
-- **Record anywhere, zero friction**: Keep using native Apple Voice Memos on iPhone or Apple Watch—no new app to learn, no manual exports or uploads.
+- **Supercharge native Mac Voice Memos (optional iPhone / Apple Watch sync)**: Works directly with Mac's built-in Voice Memos out of the box—no new app to learn, no manual exports or uploads. Enable iCloud sync to pull in iPhone and Apple Watch recordings automatically.
 - **No hardware, no subscriptions**: Speech recognition and speaker separation run locally on your Mac for free; only optional LLM summarization consumes API tokens.
 - **Audio stays on your Mac**: Raw audio files are processed strictly locally and never uploaded to third-party servers.
 - **Two clean documents per recording**: Each recording gets its own workspace folder containing a readable **Dialogue Transcript** (corrected text, inferred speaker roles, natural paragraphs) and a concise **Meeting Summary** (key conclusions, decisions, and action items).
@@ -78,7 +84,7 @@ Demo output generated from an 8m56s public Chinese historical drama clip (*Ming 
 
 ```mermaid
 flowchart LR
-    A["iPhone / Apple Watch<br/>Voice Memos"] -->|iCloud Sync| B["Mac Local Voice Memos"]
+    Opt["iPhone / Apple Watch<br/>Voice Memos (Optional)"] -. iCloud Sync .-> B["Mac Local Voice Memos"]
     B --> C["Clerk<br/>Local ASR & Diarization"]
     C --> D["Optional AI Synthesis<br/>Cloud API / Local Agent"]
     D --> E["Local Workspace Folder<br/>Transcript + Summary"]
@@ -87,7 +93,7 @@ flowchart LR
 
 | Stage | Reused Component / Capability | Role |
 | --- | --- | --- |
-| Capture & Sync | Apple Voice Memos + iCloud | Effortless recording and automatic sync to Mac |
+| Capture & Sync | Native Mac Voice Memos (optional iPhone / Apple Watch iCloud sync) | Works directly on Mac with zero manual exports; optionally pulls mobile/watch memos |
 | Local Transcription | Open-source ASR + bundled diarization models | Free, private on-device transcription & speaker separation |
 | Post-Processing | OpenAI-compatible API (DeepSeek, Qwen, etc.) or Local Agent (`Antigravity (agy)` / `Codex (codex)`) | Produces the Dialogue Transcript and Meeting Summary |
 | Archive & Delivery | Local Markdown folders + Built-in Preview + Local Directory Export / Feishu Open Platform | Permanent workspace archive, flat Obsidian/Logseq export, monthly Feishu Drive or Wiki archiving, and doc link delivery |
@@ -100,7 +106,7 @@ For deep technical details (dual-process IPC, dual-engine diarization, 4-stage e
 
 | Item | Requirement |
 | --- | --- |
-| Recording Device | iPhone / Apple Watch (signed into the same Apple ID as your Mac) |
+| Recording Source | Built-in Mac Voice Memos (ready out of the box; optional iCloud sync for iPhone / Apple Watch) |
 | Host Machine | Apple Silicon Mac (M1 / M2 / M3 / M4 series; **Intel Macs are not supported**) |
 | macOS | macOS 14.0 (Sonoma) or later |
 | Memory | 16 GB unified memory recommended |
@@ -109,13 +115,6 @@ For deep technical details (dual-process IPC, dual-engine diarization, 4-stage e
 ---
 
 ## Getting Started
-
-> [!IMPORTANT]
-> **Critical prerequisite: enable iCloud sync for Voice Memos on all your Apple devices.** This is what allows recordings from your iPhone and Apple Watch to flow automatically to your Mac.
->
-> - **iPhone**: `Settings` → `[Your Name]` → `iCloud` → `Show All` → turn on **Voice Memos**
-> - **Apple Watch**: Paired with your iPhone on the same Apple ID; recordings sync to iPhone and then via iCloud to Mac
-> - **Mac**: `System Settings` → `[Your Name]` → `iCloud` → `Show All` → turn on **Voice Memos** (open the Mac Voice Memos app once to initialize syncing)
 
 ### 1. Download & Install
 
@@ -131,15 +130,24 @@ xattr -cr /Applications/Clerk.app
 
 ### 2. Complete the One-Time Setup Wizard
 
-1. **System Permission**: Grant *Full Disk Access* so Clerk can read synced Voice Memos on your Mac.
+1. **System Permission**: Grant *Full Disk Access* so Clerk can read local Voice Memos on your Mac in read-only mode.
 2. **Local Models**: Download the local speech models with one click (defaults to the fast ModelScope mirror with automatic fallback; existing local caches are auto-detected for one-click import).
 3. **AI & Feishu (Optional)**: Choose a Cloud Model API (DeepSeek, Qwen, etc.), a signed-in local agent CLI (`Antigravity (agy)` / `Codex (codex)`), and optional Feishu push settings—or start right away in *Local-Only Mode*.
 
 ### 3. Daily Use
 
-- Record normally with **Voice Memos** on your iPhone or Apple Watch.
-- Back on your Mac, Clerk automatically transcribes, summarizes, archives, and delivers your notes.
+- Record directly using **Voice Memos on your Mac** (open the Mac Voice Memos app once to initialize its local library).
+- Once recorded, Clerk automatically transcribes, summarizes, archives, and delivers your notes.
 - Click the **Clerk** icon in the menu bar to open the main workspace. Click any recording to open the built-in preview window for transcripts, summaries, rich-text copy, and clickable timestamp audio playback, or jump to delivered docs and reprocess older recordings.
+
+> [!TIP]
+> **Optional: Enable iCloud sync for iPhone & Apple Watch**
+>
+> If you like recording on your phone or watch, enable Voice Memos iCloud sync on devices signed into the same Apple ID and those memos will automatically flow into Clerk on your Mac:
+>
+> - **iPhone**: `Settings` → `[Your Name]` → `iCloud` → `Show All` → turn on **Voice Memos**
+> - **Apple Watch**: Paired with your iPhone on the same Apple ID; recordings sync to iPhone and then via iCloud to Mac
+> - **Mac**: `System Settings` → `[Your Name]` → `iCloud` → `Show All` → turn on **Voice Memos**
 
 ---
 

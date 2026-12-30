@@ -12,7 +12,7 @@ Clerk 采用 **主控应用 + 独立推理子进程** 的双进程设计，彻�
 
 ```mermaid
 flowchart TD
-    Watch["Apple Watch / iPhone<br/>语音备忘录"] -->|iCloud 同步| VMDir["Voice Memos 目录与<br/>CloudRecordings.db"]
+    Watch["iPhone / Apple Watch<br/>语音备忘录（可选）"] -. iCloud 同步 .-> VMDir["Mac 本地 Voice Memos 目录与<br/>CloudRecordings.db"]
     VMDir --> Source["VoiceMemosSource<br/>(只读 SQLite 元数据 + 文件监听)"]
     Source --> Stabilizer["FileStabilizer<br/>(size + mtime + AVAsset 可读性)"]
     Stabilizer --> Normalizer["AudioNormalizer<br/>(AVFoundation -> 16kHz 单声道 WAV)"]
