@@ -48,8 +48,16 @@ The costs are completely transparent:
 Demo output generated from an 8m56s public Chinese historical drama clip (*Ming Dynasty in 1566*):
 
 <p align="center">
+  <img src="docs/assets/preview-reader.png" width="700" alt="Clerk Built-in Native Preview Window" />
+</p>
+
+<p align="center">
   <img src="docs/assets/feishu-doc.png" width="760" alt="Clerk Feishu Cloud Document" />
 </p>
+
+| Local Models | AI Notes & Glossary | Local Directory Push (Obsidian) | Feishu Drive & Wiki Archive |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/assets/settings-models.png" width="210" alt="Local Models" /> | <img src="docs/assets/settings-ai.png" width="210" alt="AI Notes Settings" /> | <img src="docs/assets/settings-push-local.png" width="210" alt="Local Directory Push" /> | <img src="docs/assets/settings-push.png" width="210" alt="Feishu Push Settings" /> |
 
 ---
 
@@ -59,10 +67,10 @@ Demo output generated from an 8m56s public Chinese historical drama clip (*Ming 
 - **No hardware, no subscriptions**: Speech recognition and speaker separation run locally on your Mac for free; only optional LLM summarization consumes API tokens.
 - **Audio stays on your Mac**: Raw audio files are processed strictly locally and never uploaded to third-party servers.
 - **Two clean documents per recording**: Each recording gets its own workspace folder containing a readable **Dialogue Transcript** (corrected text, inferred speaker roles, natural paragraphs) and a concise **Meeting Summary** (key conclusions, decisions, and action items).
-- **Flexible AI modes (Cloud API / Local Agent / Local-Only)**: Plug in any OpenAI-compatible API (DeepSeek, Qwen, etc.), reuse your signed-in local agent CLI (`Antigravity (agy)` / `Codex (codex)`) with no API key and optional read-only past-summary context, or stay in zero-cost Local-Only mode.
+- **Flexible AI modes (Cloud API / Local Agent / Local-Only)**: Plug in any OpenAI-compatible API (DeepSeek, Qwen, etc.), reuse your signed-in local agent CLI (`Antigravity (agy)` / `Codex (codex)`) with no API key, dynamic model/reasoning-effort picker, and optional bounded read-only past-summary context, or stay in zero-cost Local-Only mode.
 - **Built-in native Markdown preview & timestamp playback**: Open clean multi-window previews inside Clerk with instant switching between **Meeting Summary** and **Dialogue Transcript**, light/dark styling, in-page find (`⌘F`), font zoom, one-click rich-text or Markdown copy, and a bottom mini audio player that jumps straight to any clicked `[MM:SS]` timestamp.
-- **Native Feishu formatting & delivery**: Automatically converts the meeting summary into rich Feishu Docx blocks and sends the cloud doc link to your chat or group; supports custom domain glossaries and summary prompts.
-- **Hands-off existing recordings**: First launch sets a historical watermark so old recordings are never processed unexpectedly. Review, reprocess, bulk-delete, or open any workspace folder whenever you want.
+- **Independent multi-channel push (Local Directory + Feishu Drive / Wiki)**: Enable multiple push channels simultaneously (fixed order: Local Directory first, Feishu second). Export flat, clean standard Markdown notes to **Obsidian / Logseq** or cloud-synced folders with non-overwriting `_2`/`_3` suffixes, and/or convert summaries into rich **Feishu Docx** files archived monthly into a Drive folder or **Wiki node (`/wiki/...`)** with plain-text doc link delivery.
+- **Time grouping, calendar filter & hands-off existing recordings**: First launch sets a historical watermark so old recordings are never processed unexpectedly. Browse recordings with sticky `Today / Yesterday / Last 7 Days / Month` groups, full year & weekday metadata, a visual calendar filter popover, natural Chinese date search, and a unified **Push** popover.
 
 ---
 
@@ -74,7 +82,7 @@ flowchart LR
     B --> C["Clerk<br/>Local ASR & Diarization"]
     C --> D["Optional AI Synthesis<br/>Cloud API / Local Agent"]
     D --> E["Local Workspace Folder<br/>Transcript + Summary"]
-    D --> F["Feishu Docx & Link Push<br/>(Extensible Push Channels)"]
+    D --> F["Multi-Channel Push<br/>Local Directory (Obsidian/Logseq) + Feishu Docx / Wiki"]
 ```
 
 | Stage | Reused Component / Capability | Role |
@@ -82,7 +90,7 @@ flowchart LR
 | Capture & Sync | Apple Voice Memos + iCloud | Effortless recording and automatic sync to Mac |
 | Local Transcription | Open-source ASR + bundled diarization models | Free, private on-device transcription & speaker separation |
 | Post-Processing | OpenAI-compatible API (DeepSeek, Qwen, etc.) or Local Agent (`Antigravity (agy)` / `Codex (codex)`) | Produces the Dialogue Transcript and Meeting Summary |
-| Archive & Delivery | Local Markdown folders + Built-in Preview + Feishu Open Platform | Permanent local archive, in-app reading with timestamp playback, and mobile doc link delivery |
+| Archive & Delivery | Local Markdown folders + Built-in Preview + Local Directory Export / Feishu Open Platform | Permanent workspace archive, flat Obsidian/Logseq export, monthly Feishu Drive or Wiki archiving, and doc link delivery |
 
 For deep technical details (dual-process IPC, dual-engine diarization, 4-stage edit-primitive LLM pipeline, and extension protocols), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) *(Chinese)*.
 
@@ -142,7 +150,7 @@ The detailed guides are currently maintained in Chinese:
 | Document | Description |
 | --- | --- |
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Setup wizard, iCloud sync, model management, glossary & prompts, workspace layout |
-| [docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md) | Feishu self-built app permissions, auto-created archive folder, and doc link delivery |
+| [docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md) | Multi-channel push setup, Feishu self-built app permissions (incl. `wiki:wiki`), Drive/Wiki monthly archive, and link delivery |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Dual-process IPC, dual-engine diarization, 4-stage edit-primitive LLM pipeline |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Building from source, running unit tests, packaging `Clerk.app` |
 | [docs/FAQ.md](docs/FAQ.md) | Troubleshooting sync, Gatekeeper, permissions, model downloads, costs, and memory |

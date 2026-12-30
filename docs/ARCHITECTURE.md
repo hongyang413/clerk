@@ -28,10 +28,11 @@ flowchart TD
     end
 
     Align --> Post["WorkflowPostProcessor / LocalAgentPostProcessor<br/>(云端 4 阶段流水线 / 本地 Agent 沙箱)"]
-    Post --> Local["LocalMarkdownArchive<br/>(独立工作目录: 会议总结 + 对话实录)"]
+    Post --> Local["LocalMarkdownArchive<br/>(独立工作目录: 会议纪要 + 对话实录)"]
     Local --> Preview["MarkdownHTMLRenderer & MarkdownPreviewView<br/>(内置原生预览 + 时间戳回听联动)"]
+    Post --> LocalDir["LocalDirectoryArchive<br/>(平铺导出纯净 Markdown / Obsidian)"]
     Post --> Convert["MarkdownDocumentConverter<br/>(富文本块级转换)"]
-    Convert --> FeishuDoc["FeishuDocArchive<br/>(云文档 + 按月目录)"]
+    Convert --> FeishuDoc["FeishuDocArchive<br/>(云盘文件夹 / Wiki 节点按月归档)"]
     FeishuDoc --> Notify["FeishuBotCardNotifier<br/>(推送飞书云文档链接)"]
 ```
 
@@ -47,11 +48,11 @@ flowchart TD
 
 | Target | 职责 |
 | --- | --- |
-| `ClerkCore` | 核心领域契约（Protocol / DTO）、配置存储（`ClerkConfigStore`）、加密凭证（`FileSecretStore`）、SQLite 状态机（`SQLiteStateStore`）、流水线编排（`PipelineCoordinator`）、AI 后处理（`WorkflowPostProcessor`、`LocalAgentPostProcessor`）、Markdown 转换/预览渲染与归档（`LocalMarkdownArchive`、`MarkdownDocumentConverter`、`MarkdownHTMLRenderer`）、飞书集成（`FeishuDocArchive`、`FeishuBotCardNotifier`、`FeishuSetupHelper`） |
+| `ClerkCore` | 核心领域契约（Protocol / DTO）、配置存储（`ClerkConfigStore`）、加密凭证（`FileSecretStore`）、SQLite 状态机（`SQLiteStateStore`）、流水线编排（`PipelineCoordinator`）、时间分组与日历筛选引擎（`RecordingTimeOrganization`）、AI 后处理（`WorkflowPostProcessor`、`LocalAgentPostProcessor`）、Markdown 转换/预览渲染与归档（`LocalMarkdownArchive`、`LocalDirectoryArchive`、`MarkdownDocumentConverter`、`MarkdownHTMLRenderer`）、飞书集成（`FeishuDocArchive`、`FeishuBotCardNotifier`、`FeishuSetupHelper`） |
 | `ClerkMacPlatform` | macOS 平台能力：语音备忘录监听与 `CloudRecordings.db` 只读查询（`VoiceMemosSource`、`CloudRecordingsDBReader`）、文件稳定性检测（`FileStabilizer`）、原生音频重采样（`AudioNormalizer`）、权限检测（`PermissionManager`）、登录启动（`LoginItemManager`）、防休眠（`PowerAssertionManager`） |
 | `ClerkWorkerKit` | Worker 服务端、Unix Domain Socket IPC、模型管理与下载（`ModelManager`）、MLX ASR 提供方（`MlxQwen3ASRProvider`）、双引擎说话人分离提供方（`SpeechToArgmaxDiarizationProvider`）、时间戳对齐策略（`AlignmentStrategies`） |
 | `ClerkWorkerCLI` | `clerk-worker` 可执行入口，打包于 `Clerk.app/Contents/Helpers/clerk-worker` |
-| `ClerkApp` | SwiftUI 单窗口主工作台与 `MenuBarExtra` 菜单栏入口、内置 Markdown 预览多窗口管理（`MarkdownPreviewWindowManager`、`MarkdownPreviewView`）、引导向导、设置视图、行内提示组件（`ClerkTips`）与 `AppViewModel` 状态管理 |
+| `ClerkApp` | SwiftUI 单窗口主工作台与 `MenuBarExtra` 菜单栏入口、设计 Token（`ClerkDesignTokens`）、可视化日历筛选弹窗（`RecordingTimeFilterPopover`）、内置 Markdown 预览多窗口管理（`MarkdownPreviewWindowManager`、`MarkdownPreviewView`）、引导向导、设置视图、行内提示组件（`ClerkTips`）与 `AppViewModel` 状态管理 |
 
 ---
 
@@ -94,7 +95,7 @@ flowchart TD
    - **Step 3A（确定性预合并）**：合并短间隔同说话人片段（`gap <= 15s`、`maxChars <= 800`）。
    - **Step 3B（LLM 精确规则）**：以 Head+Tail 视图（超 180 字展示首 120 + 尾 120 字）识别并输出 `drop` / `reassign` / `merge` 原语，出错时优雅降级不阻断主流程。
    - **Step 3C（应用与最终归并）**：按 `drop → reassign → merge` 顺序执行并做最终合并（`gap <= 30s`、`maxChars <= 1200`）。
-4. **Stage 4 — 会议总结生成（`===META===` + `===DISCUSSION===`）**
+4. **Stage 4 — 会议纪要生成（`===META===` + `===DISCUSSION===`）**
    - 基于 Stage 3 干净对话生成标题、分类、核心摘要、待办与主题整理（支持用户自定义 `customSummaryPrompt`）。
 
 ### 本地 Agent 后处理（`LocalAgentPostProcessor`）
@@ -113,7 +114,7 @@ flowchart TD
 - **文档 1：对话实录（`_对话实录.md`）**
   - 由 `LocalMarkdownArchive.renderDialogueMarkdown` 渲染，包含 `声纹归并与纠错说明` 缩进子列表。
   - 采用清晰的 `**说话人** \`[MM:SS - MM:SS]\`` 样式，并通过零 Token 的确定性规则 `LocalMarkdownArchive.splitIntoReadableParagraphs(_:)` 对长段落按完整句号边界、转折词与逗号兜底拆分为舒适的自然段。
-- **文档 2：会议总结（`<总结标题>(YYYY-MM-DD).md` 与飞书云文档）**
+- **文档 2：会议纪要（`<纪要标题>(YYYY-MM-DD).md`、本地目录导出与飞书云文档）**
   - 不包含纠错说明与逐字稿；多条核心摘要通过 `MarkdownDocumentParser.splitSummaryItems(_:)`（含小数保护 `(?!\d)`）确保始终分行展示。
   - 飞书推送经由 `MarkdownDocumentConverter` 转换为原生飞书 Docx 块结构（标题、多级列表、表格、高亮块等）后分批写入。
 - **内置原生预览渲染（`MarkdownHTMLRenderer` + `MarkdownPreviewView`）**
@@ -131,6 +132,6 @@ flowchart TD
 - `DiarizationProvider`：说话人分离引擎（当前实现：`SpeechToArgmaxDiarizationProvider`）
 - `AlignmentStrategy`：词级时间戳与说话人时间轴对齐策略
 - `PostProcessor`：文本后处理流水线（当前实现：`WorkflowPostProcessor`、`LocalAgentPostProcessor`）
-- `ArchiveTarget`：文档归档目标（当前实现：`LocalMarkdownArchive`、`FeishuDocArchive`）
+- `ArchiveTarget`：文档归档目标（当前实现：`LocalMarkdownArchive`、`LocalDirectoryArchive`、`FeishuDocArchive`，支持飞书云盘文件夹与知识库 `/wiki/` 节点）
 - `Notifier`：消息通知渠道（当前实现：`FeishuBotCardNotifier`，发送飞书云文档链接纯文本消息）
 - `SecretStore`：敏感凭证加密存储（当前实现：`FileSecretStore`）
