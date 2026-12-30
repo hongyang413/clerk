@@ -21,6 +21,7 @@ DIST_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/Clerk.app"
 DEFAULT_BUNDLED_MODELS_DIR="${ROOT_DIR}/Resources/BundledModels"
 EMBED_MODELS_DIR="${EMBED_MODELS_DIR:-}"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 
 usage() {
     cat <<'EOF'
@@ -34,7 +35,9 @@ Options:
   --dmg-only             Skip Swift build/app assembly and package the existing dist/Clerk.app
                          into .dmg + .sha256.
   --version <ver>        Version string for CFBundleShortVersionString and DMG filename
-                         (default: 1.0.6; leading 'v' is normalized automatically).
+                         (default: 1.0.7; leading 'v' is normalized automatically).
+  --sign <identity>      Code signing identity (e.g. "Clerk Local Dev", "Developer ID Application: ...",
+                         "-" for ad-hoc, or "none" to skip signing).
   -h, --help             Show this help message.
 
 Environment variables:
@@ -45,6 +48,8 @@ Environment variables:
   DMG_ONLY               Set to 1 to skip build and only create .dmg and .sha256
   SCRATCH_PATH           SwiftPM scratch path (default: /tmp/clerk-build-native when native ML enabled)
   EMBED_MODELS_DIR       Alternative way to specify --embed-models directory
+  CODESIGN_IDENTITY      Alternative way to specify --sign identity (auto-detects "Clerk Local Dev"
+                         certificate if available; falls back to ad-hoc "-")
   SWIFT_BUILD_FLAGS      Extra flags passed to `swift build`
 EOF
 }
@@ -88,6 +93,22 @@ while [[ $# -gt 0 ]]; do
             fi
             shift
             ;;
+        --sign)
+            if [[ $# -lt 2 || -z "${2}" ]]; then
+                echo "Error: --sign requires an identity argument" >&2
+                exit 1
+            fi
+            CODESIGN_IDENTITY="$2"
+            shift 2
+            ;;
+        --sign=*)
+            CODESIGN_IDENTITY="${1#*=}"
+            if [[ -z "${CODESIGN_IDENTITY}" ]]; then
+                echo "Error: --sign requires a non-empty identity argument" >&2
+                exit 1
+            fi
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -103,7 +124,7 @@ done
 if [[ "${DMG_ONLY}" == "1" && -z "${APP_VERSION}" && -f "${APP_BUNDLE}/Contents/Info.plist" ]]; then
     APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_BUNDLE}/Contents/Info.plist" 2>/dev/null || true)"
 fi
-APP_VERSION="${APP_VERSION:-1.0.6}"
+APP_VERSION="${APP_VERSION:-1.0.7}"
 CLEAN_VERSION="${APP_VERSION#v}"
 if [[ -z "${CLEAN_VERSION}" ]]; then
     echo "Error: Invalid version '${APP_VERSION}'" >&2
@@ -206,20 +227,56 @@ if [[ ! -d "${APP_BUNDLE}/Contents/Helpers/mlx-swift_Cmlx.bundle" ]]; then
     done
 fi
 
-for metallib_name in default.metallib mlx.metallib; do
-    if [[ -f "${BIN_DIR}/${metallib_name}" ]]; then
-        cp "${BIN_DIR}/${metallib_name}" "${APP_BUNDLE}/Contents/Helpers/${metallib_name}"
-        cp "${BIN_DIR}/${metallib_name}" "${APP_BUNDLE}/Contents/Resources/${metallib_name}"
+# Normalize flat SwiftPM resource bundles under Contents/Helpers/ into standard macOS bundle layout
+# so codesign accepts them as signed subcomponents.
+for helper_bundle in "${APP_BUNDLE}/Contents/Helpers"/*.bundle; do
+    if [[ -d "${helper_bundle}" && ! -f "${helper_bundle}/Contents/Info.plist" ]]; then
+        bundle_stem="$(basename "${helper_bundle}" .bundle)"
+        bundle_id_slug="$(echo "${bundle_stem}" | tr '_' '-' | tr -cd 'A-Za-z0-9.-')"
+        mv "${helper_bundle}" "${helper_bundle}.flat"
+        mkdir -p "${helper_bundle}/Contents/Resources"
+        cp -R "${helper_bundle}.flat/." "${helper_bundle}/Contents/Resources/"
+        rm -rf "${helper_bundle}.flat"
+        cat > "${helper_bundle}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.hongyang413.clerk.bundle.${bundle_id_slug}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>${bundle_stem}</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${CLEAN_VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+</dict>
+</plist>
+EOF
     fi
 done
 
-# Also place colocated mlx.metallib & default.metallib next to clerk-worker so MLX primary lookup succeeds immediately
+for metallib_name in default.metallib mlx.metallib; do
+    if [[ -f "${BIN_DIR}/${metallib_name}" ]]; then
+        cp "${BIN_DIR}/${metallib_name}" "${APP_BUNDLE}/Contents/Resources/${metallib_name}"
+        ln -sf "../Resources/${metallib_name}" "${APP_BUNDLE}/Contents/Helpers/${metallib_name}"
+    fi
+done
+
+# Also symlink colocated mlx.metallib & default.metallib next to clerk-worker so MLX primary lookup succeeds
+# without placing raw non-Mach-O files inside Contents/Helpers/ (which would fail strict codesign).
 CMLX_METALLIB="${APP_BUNDLE}/Contents/Helpers/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"
 if [[ -s "${CMLX_METALLIB}" ]]; then
     for metallib_name in default.metallib mlx.metallib; do
-        if [[ ! -s "${APP_BUNDLE}/Contents/Helpers/${metallib_name}" ]]; then
-            cp "${CMLX_METALLIB}" "${APP_BUNDLE}/Contents/Helpers/${metallib_name}"
+        if [[ ! -s "${APP_BUNDLE}/Contents/Resources/${metallib_name}" ]]; then
             cp "${CMLX_METALLIB}" "${APP_BUNDLE}/Contents/Resources/${metallib_name}"
+        fi
+        if [[ ! -e "${APP_BUNDLE}/Contents/Helpers/${metallib_name}" ]]; then
+            ln -sf "../Resources/${metallib_name}" "${APP_BUNDLE}/Contents/Helpers/${metallib_name}"
         fi
     done
 fi
@@ -297,7 +354,60 @@ else
     echo "Lightweight bundle mode (no embedded models; bundle size: $(du -sh "${APP_BUNDLE}" | awk '{print $1}'))"
 fi
 
-echo "Successfully assembled unsigned app bundle at ${APP_BUNDLE}"
+echo "Successfully assembled app bundle at ${APP_BUNDLE}"
+
+SIGN_ID=""
+SIGN_MODE=""
+if [[ "${CODESIGN_IDENTITY}" == "none" ]]; then
+    SIGN_MODE="none"
+elif [[ -n "${CODESIGN_IDENTITY}" ]]; then
+    SIGN_ID="${CODESIGN_IDENTITY}"
+    SIGN_MODE="explicit"
+else
+    DETECTED_LOCAL_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Clerk Local Dev/ {print $2; exit}' || true)"
+    if [[ -n "${DETECTED_LOCAL_IDENTITY}" ]]; then
+        SIGN_ID="${DETECTED_LOCAL_IDENTITY}"
+        SIGN_MODE="auto-local"
+    else
+        SIGN_ID="-"
+        SIGN_MODE="adhoc"
+    fi
+fi
+
+if [[ "${SIGN_MODE}" == "none" ]]; then
+    echo "Skipping code signing (CODESIGN_IDENTITY=none)."
+elif [[ "${SIGN_ID}" == "Developer ID Application:"* ]]; then
+    echo "Signing ${APP_BUNDLE} with Developer ID identity '${SIGN_ID}' (hardened runtime + timestamp)..."
+    for helper_bundle in "${APP_BUNDLE}/Contents/Helpers"/*.bundle; do
+        if [[ -d "${helper_bundle}" ]]; then
+            codesign --force --timestamp --sign "${SIGN_ID}" "${helper_bundle}"
+        fi
+    done
+    codesign --force --options runtime --timestamp --sign "${SIGN_ID}" "${APP_BUNDLE}/Contents/Helpers/clerk-worker"
+    codesign --force --options runtime --timestamp --sign "${SIGN_ID}" "${APP_BUNDLE}"
+    echo "Code signing complete (Developer ID: ${SIGN_ID})."
+elif [[ "${SIGN_ID}" == "-" ]]; then
+    echo "Signing ${APP_BUNDLE} with ad-hoc signature (binding Info.plist and bundle identifier)..."
+    for helper_bundle in "${APP_BUNDLE}/Contents/Helpers"/*.bundle; do
+        if [[ -d "${helper_bundle}" ]]; then
+            codesign --force --sign - "${helper_bundle}"
+        fi
+    done
+    codesign --force --sign - "${APP_BUNDLE}/Contents/Helpers/clerk-worker"
+    codesign --force --sign - "${APP_BUNDLE}"
+    echo "Code signing complete (ad-hoc)."
+    echo "Tip: Create a local self-signed code signing certificate named \"Clerk Local Dev\" (or pass CODESIGN_IDENTITY=...) to retain macOS Full Disk Access across local rebuilds."
+else
+    echo "Signing ${APP_BUNDLE} with identity '${SIGN_ID}' (${SIGN_MODE})..."
+    for helper_bundle in "${APP_BUNDLE}/Contents/Helpers"/*.bundle; do
+        if [[ -d "${helper_bundle}" ]]; then
+            codesign --force --sign "${SIGN_ID}" "${helper_bundle}"
+        fi
+    done
+    codesign --force --sign "${SIGN_ID}" "${APP_BUNDLE}/Contents/Helpers/clerk-worker"
+    codesign --force --sign "${SIGN_ID}" "${APP_BUNDLE}"
+    echo "Code signing complete (${SIGN_ID})."
+fi
 fi
 
 if [[ "${CREATE_DMG}" == "1" ]]; then

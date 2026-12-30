@@ -45,6 +45,25 @@ public struct PermissionManager: Sendable {
         return false
     }
 
+    /// Returns `true` if `error` (or an underlying error in its chain) represents a macOS permission denial.
+    public static func isPermissionDeniedError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 5 {
+            if nsError.domain == NSCocoaErrorDomain &&
+                (nsError.code == NSFileReadNoPermissionError || nsError.code == NSFileWriteNoPermissionError) {
+                return true
+            }
+            if nsError.domain == NSPOSIXErrorDomain &&
+                (nsError.code == Int(EPERM) || nsError.code == Int(EACCES)) {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
     /// Opens System Settings -> Privacy & Security -> Full Disk Access.
     @MainActor
     public func openFullDiskAccessSettings() {

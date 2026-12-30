@@ -84,6 +84,24 @@ struct StatusBarPopoverView: View {
                 }
             }
 
+            if !viewModel.hasFullDiskAccess {
+                HStack(spacing: 8) {
+                    Button("打开系统设置") {
+                        viewModel.openFullDiskAccessSettings()
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.mini)
+
+                    Button("重新检查") {
+                        Task { await viewModel.refreshPermissions() }
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.mini)
+
+                    Spacer()
+                }
+            }
+
             if let progress = viewModel.activeProgress {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(progress.title)

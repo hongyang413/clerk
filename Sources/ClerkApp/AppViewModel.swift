@@ -1084,7 +1084,7 @@ public final class AppViewModel {
             clearError(scope: .voiceMemos)
             await refreshRecordings()
         } catch {
-            recordError("建立历史水位线失败: \(error.localizedDescription)", scope: .voiceMemos)
+            await handleVoiceMemosAccessError(error, actionDescription: "建立历史水位线失败")
         }
     }
 
@@ -1136,7 +1136,7 @@ public final class AppViewModel {
             }
         } catch {
             isWatching = false
-            recordError("启动语音备忘录自动同步失败: \(error.localizedDescription)", scope: .voiceMemos)
+            await handleVoiceMemosAccessError(error, actionDescription: "启动语音备忘录自动同步失败")
         }
     }
 
@@ -1180,8 +1180,31 @@ public final class AppViewModel {
         await reconcileVoiceMemosSnapshot(isManual: false)
     }
 
+    private func handleVoiceMemosAccessError(_ error: Error, actionDescription: String) async {
+        if PermissionManager.isPermissionDeniedError(error) || !permissionManager.hasFullDiskAccess() {
+            let granted = permissionManager.hasFullDiskAccess()
+            if !granted {
+                hasFullDiskAccess = false
+                await stopWatching()
+                clearError(scope: .voiceMemos)
+                return
+            }
+            recordError(
+                "\(actionDescription): \(error.localizedDescription)（请检查「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中 Clerk 的授权状态）",
+                scope: .voiceMemos
+            )
+            return
+        }
+        recordError("\(actionDescription): \(error.localizedDescription)", scope: .voiceMemos)
+    }
+
     public func handleForegroundRescan() async {
-        guard hasFinishedInitialBootstrap, hasFullDiskAccess, !needsOnboarding, !isPaused, isWatching else { return }
+        guard hasFinishedInitialBootstrap else { return }
+        if !hasFullDiskAccess {
+            await refreshPermissions()
+            return
+        }
+        guard !needsOnboarding, !isPaused, isWatching else { return }
         await reconcileVoiceMemosSnapshot(isManual: false)
     }
 
@@ -1216,7 +1239,10 @@ public final class AppViewModel {
                 clearError(scope: .voiceMemos)
                 totalNewlyEnqueued += await reconcileScanReport(report)
             } catch {
-                recordError("扫描语音备忘录失败: \(error.localizedDescription)", scope: .voiceMemos)
+                await handleVoiceMemosAccessError(error, actionDescription: "扫描语音备忘录失败")
+                if !hasFullDiskAccess {
+                    break
+                }
             }
         } while needsFollowUpRescan
 
@@ -1455,7 +1481,7 @@ public final class AppViewModel {
                 setTemporaryScanFeedback("已重新拉取，当前没有可恢复的已隐藏录音")
             }
         } catch {
-            recordError("重新拉取失败: \(error.localizedDescription)", scope: .voiceMemos)
+            await handleVoiceMemosAccessError(error, actionDescription: "重新拉取失败")
         }
     }
 

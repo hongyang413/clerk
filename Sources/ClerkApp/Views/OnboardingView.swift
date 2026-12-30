@@ -278,7 +278,8 @@ struct OnboardingView: View {
                         .font(.caption.bold())
                     Text("1. 点击上方「打开系统设置」跳转到「隐私与安全性 → 完全磁盘访问权限」。")
                     Text("2. 找到并开启「Clerk」右侧开关；若列表中没有，请点击左下角「+」添加。")
-                    Text("3. 授权完成后切回本窗口，系统会自动识别并解锁下一步。")
+                    Text("3. 若更新或重新安装了 Clerk 且开关已打开却仍提示未授权，请先选中「Clerk」点左下角「-」移除旧条目，再点「+」重新添加。")
+                    Text("4. 授权完成后切回本窗口，系统会自动识别并继续（如仍未生效可完全退出后重启 Clerk）。")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
