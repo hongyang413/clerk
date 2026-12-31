@@ -215,6 +215,7 @@ struct MainWorkspaceView: View {
         case .paused: return "已暂停"
         case .processing: return "处理中"
         case .permissionRequired: return "需授权"
+        case .directoryNotInitialized: return "待初始化"
         case .error: return "异常"
         }
     }
@@ -225,6 +226,7 @@ struct MainWorkspaceView: View {
         case .paused: return "语音备忘录自动同步已暂停，点击下方「恢复同步」重新开启"
         case .processing: return "正在转写或整理新录音"
         case .permissionRequired: return "需要完全磁盘访问权限才能读取语音备忘录"
+        case .directoryNotInitialized: return "尚未检测到本机「语音备忘录」目录，请先打开「语音备忘录」或开启 iCloud 同步"
         case let .error(message): return message
         }
     }
@@ -322,6 +324,7 @@ struct MainWorkspaceView: View {
         case .paused: return .secondary
         case .processing: return .accentColor
         case .permissionRequired: return .orange
+        case .directoryNotInitialized: return .orange
         case .error: return .red
         }
     }

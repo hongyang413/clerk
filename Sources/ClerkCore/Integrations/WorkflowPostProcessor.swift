@@ -360,10 +360,15 @@ public final class WorkflowPostProcessor: PostProcessor {
     private let maxConcurrentChunks: Int
     private let summaryPrompt: String
     private let domainGlossary: [String]
+    private let archiveDirectoryURL: URL?
+    private let glossaryPhoneticIndex: GlossaryPhoneticIndex
     private let allProtectedTerms: Set<String>
 
     private static let stage2FullTextThreshold = 35_000
     private static let stage2SampleTargetChars = 28_000
+    private static let stage2ArchiveMaxFiles = 8
+    private static let stage2ArchiveMaxChars = 4_500
+    private static let stage2ArchivePerFileLimit = 750
     private static let stage3PreMergeGapSeconds: Double = 15.0
     private static let stage3PreMergeMaxChars = 800
     private static let stage3FinalMergeGapSeconds: Double = 30.0
@@ -378,7 +383,8 @@ public final class WorkflowPostProcessor: PostProcessor {
         maxConcurrentChunks: Int = 4,
         dialoguePrompt: String = DefaultAIPrompts.dialogueOrganizationInstructions,
         summaryPrompt: String = DefaultAIPrompts.summarySynthesisInstructions,
-        domainGlossary: [String] = []
+        domainGlossary: [String] = [],
+        archiveDirectoryURL: URL? = nil
     ) {
         _ = dialoguePrompt // Kept for source compatibility; Stages 1-3 are system-managed primitives.
         self.client = client
@@ -390,7 +396,12 @@ public final class WorkflowPostProcessor: PostProcessor {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .uniqued()
-        self.allProtectedTerms = Self.protectedDomainTerms.union(self.domainGlossary)
+        self.archiveDirectoryURL = archiveDirectoryURL
+        self.glossaryPhoneticIndex = GlossaryPhoneticIndex(
+            glossary: self.domainGlossary,
+            extraProtectedTerms: Self.protectedDomainTerms
+        )
+        self.allProtectedTerms = self.glossaryPhoneticIndex.protectedTerms
     }
 
     public func process(
@@ -465,22 +476,9 @@ public final class WorkflowPostProcessor: PostProcessor {
             logs: &editLogs
         )
 
-        // Stage 3: Hybrid deterministic pre-merge + targeted LLM rules + final coalesce
-        let preMergedTurns = Self.preMergeSegments(
-            workingSegments,
-            maxGapSeconds: Self.stage3PreMergeGapSeconds,
-            maxCharacters: Self.stage3PreMergeMaxChars
-        )
-        let stage3Result = await runStage3MergeRulesWithFallback(
-            turns: preMergedTurns,
-            groupCanonicalName: stage2Applied.groupCanonicalName,
-            groupMemberIds: stage2Applied.groupMemberIds,
-            logs: &editLogs
-        )
-        let stage3Applied = applyStage3Rules(
-            stage3Result,
-            preMergedTurns: preMergedTurns,
-            groupCanonicalName: stage2Applied.groupCanonicalName,
+        // Stage 3: Purely deterministic pre-merge + zero-token sandwich shard absorption + final coalesce
+        let stage3Applied = coalesceTurnsDeterministically(
+            workingSegments: workingSegments,
             groupDisplayName: stage2Applied.groupDisplayName,
             logs: &editLogs
         )
@@ -495,14 +493,22 @@ public final class WorkflowPostProcessor: PostProcessor {
         }
 
         let cleanedTranscript = stage3Applied.finalSegments
-        let proofreadDocumentText = Self.formatTranscriptForSummary(cleanedTranscript)
+        let knownCompactIDSet = Set(compressed.reverseSpeakerMap.keys)
+        let canonicalNameMap = SummarySpeakerSanitizer.canonicalNameMap(
+            from: stage2Applied.speakerProfiles,
+            knownCompactIDs: knownCompactIDSet
+        )
+        let proofreadSummaryText = Self.formatTranscriptForSummary(
+            cleanedTranscript,
+            knownCompactIDs: knownCompactIDSet
+        )
 
-        // Stage 4: Final meeting summary from clean Document 1
+        // Stage 4: Final meeting summary from clean Document 1 (names without raw speaker IDs)
         let summaryOutput = try await synthesizeMeetingSummary(
-            proofreadText: proofreadDocumentText,
+            proofreadText: proofreadSummaryText,
             compressed: compressed,
             speakerProfiles: stage2Applied.speakerProfiles,
-            displaySpeakerMap: stage2Applied.displaySpeakerMap,
+            canonicalNameMap: canonicalNameMap,
             context: context,
             language: transcript.language
         )
@@ -514,6 +520,17 @@ public final class WorkflowPostProcessor: PostProcessor {
             stage3Stats: stage3Applied.stats
         )
 
+        let sanitized = MeetingArtifactFinalizer.sanitizeSummaryContent(
+            summary: summaryOutput.summary,
+            actionItems: summaryOutput.actionItems.map {
+                ActionItem(description: $0.description, owner: $0.owner, due: $0.due)
+            },
+            decisions: summaryOutput.decisions,
+            discussionMarkdown: summaryOutput.discussionMarkdown,
+            idToName: canonicalNameMap,
+            knownCompactIDs: knownCompactIDSet
+        )
+
         return MeetingArtifact(
             recordingID: context.recordingID,
             title: resolvedTitle.isEmpty ? Self.fallbackTitle(context: context) : resolvedTitle,
@@ -521,19 +538,13 @@ public final class WorkflowPostProcessor: PostProcessor {
             category: summaryOutput.category,
             recordedAt: context.recordedAt,
             duration: context.duration,
-            summary: summaryOutput.summary.trimmingCharacters(in: .whitespacesAndNewlines),
-            actionItems: summaryOutput.actionItems.map {
-                ActionItem(
-                    description: $0.description,
-                    owner: $0.owner?.nilIfEmpty,
-                    due: $0.due?.nilIfEmpty
-                )
-            },
-            decisions: summaryOutput.decisions.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+            summary: sanitized.summary,
+            actionItems: sanitized.actionItems,
+            decisions: sanitized.decisions,
             keyTopics: summaryOutput.keyTopics.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
             speakerProfiles: stage2Applied.speakerProfiles,
             organizedSections: [],
-            summaryDiscussionMarkdown: summaryOutput.discussionMarkdown?.nilIfEmpty,
+            summaryDiscussionMarkdown: sanitized.discussionMarkdown,
             correctionNotes: correctionNotes,
             cleanedTranscript: cleanedTranscript,
             rawTranscript: transcript.segments
@@ -602,30 +613,27 @@ public final class WorkflowPostProcessor: PostProcessor {
     ) async throws -> Stage1ChunkResponse {
         let chunkText = chunk.map { Self.formatIndexedLine($0) }.joined(separator: "\n")
         let protectedList = allProtectedTerms.sorted().joined(separator: "、")
-        let glossarySection: String
-        if domainGlossary.isEmpty {
-            glossarySection = ""
-        } else {
-            glossarySection = "\n用户常用专有名词参考词表（遇到发音相近的明显误识别时优先校正为此词表，且严禁改写这些标准词）：\n\(domainGlossary.joined(separator: "、"))\n"
-        }
+        let glossarySection = SpeakerRoleInferenceSpec.formatGlossaryPromptBlock(
+            domainGlossary,
+            purpose: .correction
+        )
 
         let systemPrompt = """
-        你是专业的中文语音转写（ASR）纠错专家。请通读本段带编号的原始转写，**只输出极简的纠错原语 JSON，严禁输出全文**。
+        你是中文语音转写（ASR）高保真纠错专家。请通读带编号的原始转写，**只输出纠错原语 JSON，严禁输出全文**。
 
-        职责边界（高保真纠错，不润色）：
-        - 只修复明显的 ASR 同音错字、专有名词/人名/公司名误识别、被拆散的英文缩写（如 `O T T` -> `OTT`）、明显的无意义重复口吃或纯杂音废句。
-        - 保留原始口语节奏与句式，不要改写成书面语，不要总结，不要修改说话人编号。
+        核心原则：
+        1. 声学还原，不改写原意：仅修复明显的 ASR 语音/拼写误识别（同音或近音错字、专有名词误写、被拆散的英文缩写）及无意义口吃重复；保留原始口语风格，不润色、不总结、不改说话人编号。
+        2. 原文优先，宁缺毋滥：上下文语义通顺或无法确认原意处一律保留原文；未出现在参考词表中的实体也可能是正常专有名词，不得无据替换为词表词。
         \(glossarySection)
-        原语规则：
-        1. `globalReplacements`：跨多处出现的高频术语/专有名词/人名误识别，提供 `from -> to`（`from` 至少 2 个字符，确保不会误伤其他正常词）。
-           **严禁将标准领域术语作为 `from` 进行替换（受保护词表：\(protectedList)）。**
-        2. `segmentEdits`：针对单个编号 `segId` 的局部修正：
-           - `replace`：将 `target` 原文精确子串替换为 `replacement`（若该词在段内重复出现，请在 `target` 中带上前后 2~4 个字作锚点）。
-           - `delete`：删除 `target` 原文精确子串（无意义卡顿/重复词，`replacement` 填空字符串）。
-           - `drop`：仅用于整句纯杂音、毫无语义的废句（`target` 和 `replacement` 填空字符串）。
-           - `rewrite`：**严格限用**，仅当 ≤120 字的短句 ASR 严重崩坏、逐词替换反而更长时才使用（`target` 填空字符串）。
+        原语规范：
+        1. `globalReplacements`：仅用于全篇无歧义的固定误识别（`from` 至少 2 个字符，且不得命中受保护标准词：\(protectedList)）。任何依赖语境才能判断的词禁止放入全局替换。
+        2. `segmentEdits`：针对单个 `segId` 的局部修正：
+           - `replace`：精确替换原文子串（段内多次出现时带前后 2~4 字锚点）。
+           - `delete`：删除无意义卡顿或重复子串（`replacement` 置空）。
+           - `drop`：仅用于整句无任何语义的纯杂音废句（`target`/`replacement` 置空）。
+           - `rewrite`：仅限 ≤120 字且 ASR 严重崩坏、逐词替换反而更繁琐的短句（`target` 置空）。
 
-        原则：宁缺毋滥。发音含糊但无法确定原意处保持原文，严禁脑补。严格按 JSON Schema 输出。
+        严格按 JSON Schema 输出。
         """
 
         let userPrompt = "原始录音：\(context.sourceTitle ?? "无") | 语言：\(language) | 第 \(chunkIndex)/\(totalChunks) 段\n\n\(chunkText)"
@@ -678,7 +686,8 @@ public final class WorkflowPostProcessor: PostProcessor {
             ],
             schema: schema,
             temperature: 0.1,
-            stage: "stage1_asr_edits_chunk_\(chunkIndex)"
+            stage: "stage1_asr_edits_chunk_\(chunkIndex)",
+            thinkingMode: .disabled
         )
     }
 
@@ -687,9 +696,11 @@ public final class WorkflowPostProcessor: PostProcessor {
         to workingSegments: inout [IndexedSegment],
         logs: inout [String]
     ) -> Stage1ApplyStats {
+        let originalSnapshot = workingSegments
         var segApplied = 0
         var segSkipped = 0
         var segDropped = 0
+        var guardSkippedDrops = 0
 
         logs.append("")
         logs.append("--- Stage 1: ASR 纠错原语应用 ---")
@@ -708,10 +719,18 @@ public final class WorkflowPostProcessor: PostProcessor {
                 }
                 switch edit.op {
                 case "drop":
-                    workingSegments[edit.segId].dropped = true
-                    segApplied += 1
-                    segDropped += 1
-                    logs.append("  [DROP] #\(edit.segId): \(workingSegments[edit.segId].text.prefix(60))")
+                    let seg = workingSegments[edit.segId]
+                    let duration = max(0, seg.end - seg.start)
+                    if let reason = checkDropGuardrail(text: seg.text, duration: duration, maxChars: 15, maxDuration: 2.0) {
+                        segSkipped += 1
+                        guardSkippedDrops += 1
+                        logs.append("  [GUARD-SKIP-DROP] #\(edit.segId) (\(reason)): '\(seg.text.prefix(60))'")
+                    } else {
+                        workingSegments[edit.segId].dropped = true
+                        segApplied += 1
+                        segDropped += 1
+                        logs.append("  [DROP] #\(edit.segId): \(seg.text.prefix(60))")
+                    }
                 case "rewrite":
                     let origLen = workingSegments[edit.segId].text.count
                     let repl = edit.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -729,6 +748,15 @@ public final class WorkflowPostProcessor: PostProcessor {
                     guard !target.isEmpty, workingSegments[edit.segId].text.contains(target) else {
                         segSkipped += 1
                         logs.append("  [SKIP] #\(edit.segId) replace target not found: '\(target)'")
+                        continue
+                    }
+                    if let reason = GlobalReplacementGuardrail.validateSegmentReplace(
+                        target: target,
+                        replacement: edit.replacement,
+                        index: glossaryPhoneticIndex
+                    ) {
+                        segSkipped += 1
+                        logs.append("  [GUARD-REJECT-REPLACE] #\(edit.segId): '\(target)' -> '\(edit.replacement)' (\(reason.rawValue))")
                         continue
                     }
                     workingSegments[edit.segId].text = workingSegments[edit.segId].text.replacingOccurrences(of: target, with: edit.replacement)
@@ -757,12 +785,14 @@ public final class WorkflowPostProcessor: PostProcessor {
             for item in res.globalReplacements {
                 let from = item.from.trimmingCharacters(in: .whitespacesAndNewlines)
                 let to = item.to.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard from.count >= 2, !to.isEmpty, from != to else {
-                    logs.append("  [REJECT-GLOBAL] '\(from)' -> '\(to)' (invalid)")
-                    continue
-                }
-                guard !allProtectedTerms.contains(from) else {
-                    logs.append("  [REJECT-GLOBAL] '\(from)' -> '\(to)' (protected term)")
+                if let reason = GlobalReplacementGuardrail.validate(from: from, to: to, index: glossaryPhoneticIndex) {
+                    let label: String
+                    switch reason {
+                    case .invalid: label = "invalid"
+                    case .protectedTerm: label = "protected term"
+                    case .phoneticallyImplausible: label = "phonetically implausible"
+                    }
+                    logs.append("  [REJECT-GLOBAL] '\(from)' -> '\(to)' (\(label))")
                     continue
                 }
                 if dedupGlobal[from] == nil {
@@ -799,8 +829,13 @@ public final class WorkflowPostProcessor: PostProcessor {
             }
         }
 
-        // Safety net: if somehow all segments got dropped, restore original non-empty state won't be needed if Stage 1 obeys prompt.
-        logs.append("Stage 1 summary: segApplied=\(segApplied), segSkipped=\(segSkipped), segDropped=\(segDropped), globalHits=\(totalGlobalHits)")
+        // Safety net: if somehow all segments got dropped, restore original non-empty snapshot.
+        if workingSegments.allSatisfy({ $0.dropped }) && !originalSnapshot.isEmpty {
+            workingSegments = originalSnapshot
+            segDropped = 0
+            logs.append("  [SAFETY-NET] All segments were dropped; restored original snapshot")
+        }
+        logs.append("Stage 1 summary: segApplied=\(segApplied), segSkipped=\(segSkipped), segDropped=\(segDropped), guardSkippedDrops=\(guardSkippedDrops), globalHits=\(totalGlobalHits)")
         return Stage1ApplyStats(
             segApplied: segApplied,
             segSkipped: segSkipped,
@@ -827,16 +862,40 @@ public final class WorkflowPostProcessor: PostProcessor {
         }.joined(separator: "\n")
 
         let stage2Text = Self.buildStage2TranscriptView(active, knownCompactIDs: knownCompactIDs)
+        let archiveMarkdown = archiveDirectoryURL.flatMap {
+            PostProcessingKnowledgeContext.buildArchiveSnapshotMarkdown(
+                from: $0,
+                maxFiles: Self.stage2ArchiveMaxFiles,
+                maxTotalChars: Self.stage2ArchiveMaxChars,
+                perFileLimit: Self.stage2ArchivePerFileLimit,
+                excludingSourceTitle: context.sourceTitle,
+                excludingRecordedAt: context.recordedAt
+            )
+        }
+        let knowledge = PostProcessingKnowledgeContext(
+            domainGlossary: domainGlossary,
+            archiveContextMarkdown: archiveMarkdown
+        )
+        let glossarySection = SpeakerRoleInferenceSpec.formatGlossaryPromptBlock(
+            knowledge.domainGlossary,
+            purpose: .speakerInference
+        )
+        let archiveSection = SpeakerRoleInferenceSpec.formatInlineArchiveContextBlock(
+            knowledge.archiveContextMarkdown
+        )
+        let mappingRules = SpeakerRoleInferenceSpec.speakerMappingPromptRules(
+            knownCompactIDs: knownCompactIDs,
+            usesArchiveFile: false
+        )
 
         let systemPrompt = """
-        你是专业的会议说话人识别与声纹纠偏专家。请通读纠错后的对话，**只输出 speaker -> 角色/归并组 的 JSON 映射，严禁输出正文**。
+        你是会议说话人识别与声纹归并专家。请通读对话，**只输出 speaker -> 角色与归并组 的 JSON 映射，严禁输出正文**。
 
         要求：
-        1. `speakerMappings` 必须覆盖全部短编号（S0、S1...）。
-        2. 根据称呼、自称、话题归属、主导权、跨编号句子连续性（如上一句说到一半被切到另一个编号续接）判断是否发生了声纹漂移误拆分。
-        3. 若多个编号实为同一人，赋予**完全相同的 `canonicalGroup`（如 `G1`、`G2`）和完全相同的 `inferredName`**（≤18 字；无法 100% 确定时加“（疑似）”），并在 `roleDescription` 说明角色职责及归并依据。
-        4. `mergeNotes` 简洁总结声纹归并判断和依据（无则填空字符串）。
-        5. 严格按 JSON Schema 输出，严禁编造事实或姓名。
+        1. 声纹归并（保守原则，宁分勿错合）：仅当跨编号存在明确连续性或同一身份证据（如同一句话被切分续接、上下文指向同一人且未互相交替对话）时，才归入同一 `canonicalGroup`；不得仅凭话题相近或时间不重叠合并。
+        2. \(mappingRules)
+        3. `mergeNotes`：简要说明声纹归并依据与仍存疑的判断（无则置空；仅用于实录与日志，不进入会议总结）。
+        4. 严格按 JSON Schema 输出，严禁编造事实或姓名。
         """
 
         let userPrompt = """
@@ -844,6 +903,7 @@ public final class WorkflowPostProcessor: PostProcessor {
 
         说话人统计：
         \(speakerStats)
+        \(glossarySection)\(archiveSection)
 
         纠错后对话内容：
         \(stage2Text)
@@ -859,12 +919,19 @@ public final class WorkflowPostProcessor: PostProcessor {
                         "items": .object([
                             "type": .string("object"),
                             "properties": .object([
-                                "speakerId": .object(["type": .string("string")]),
                                 "canonicalGroup": .object(["type": .string("string")]),
+                                "evidence": .object(["type": .string("string")]),
                                 "inferredName": .object(["type": .string("string")]),
                                 "roleDescription": .object(["type": .string("string")]),
+                                "speakerId": .object(["type": .string("string")]),
                             ]),
-                            "required": .array([.string("speakerId"), .string("canonicalGroup"), .string("inferredName"), .string("roleDescription")]),
+                            "required": .array([
+                                .string("speakerId"),
+                                .string("canonicalGroup"),
+                                .string("evidence"),
+                                .string("inferredName"),
+                                .string("roleDescription"),
+                            ]),
                             "additionalProperties": .bool(false),
                         ]),
                     ]),
@@ -882,7 +949,8 @@ public final class WorkflowPostProcessor: PostProcessor {
             ],
             schema: schema,
             temperature: 0.1,
-            stage: "stage2_speaker_roles"
+            stage: "stage2_speaker_roles",
+            thinkingMode: .low
         )
     }
 
@@ -892,297 +960,122 @@ public final class WorkflowPostProcessor: PostProcessor {
         to workingSegments: inout [IndexedSegment],
         logs: inout [String]
     ) -> Stage2AppliedMappings {
-        var groupCanonicalName: [String: String] = [:]
-        var groupMemberIds: [String: [String]] = [:]
-        var mappingBySpeaker: [String: Stage2SpeakerMapping] = [:]
-
-        for mapping in result.speakerMappings {
-            let sid = mapping.speakerId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !sid.isEmpty else { continue }
-            let group = mapping.canonicalGroup.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? sid
-            if groupCanonicalName[group] == nil {
-                let name = mapping.inferredName.trimmingCharacters(in: .whitespacesAndNewlines)
-                groupCanonicalName[group] = name.isEmpty ? group : name
-            }
-            groupMemberIds[group, default: []].append(sid)
-            mappingBySpeaker[sid] = Stage2SpeakerMapping(
-                speakerId: sid,
-                canonicalGroup: group,
-                inferredName: groupCanonicalName[group] ?? sid,
-                roleDescription: mapping.roleDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        let drafts = result.speakerMappings.map { mapping in
+            SpeakerMappingDraft(
+                speakerId: mapping.speakerId,
+                canonicalGroup: mapping.canonicalGroup,
+                evidence: mapping.evidence,
+                inferredName: mapping.inferredName,
+                roleDescription: mapping.roleDescription
             )
         }
-
-        // Guarantee every known speaker ID has a profile
-        var speakerProfiles: [SpeakerProfile] = []
-        var speakerToGroup: [String: String] = [:]
-        for sid in knownCompactIDs {
-            if let mapped = mappingBySpeaker[sid] {
-                speakerToGroup[sid] = mapped.canonicalGroup
-                speakerProfiles.append(SpeakerProfile(
-                    id: sid,
-                    inferredName: groupCanonicalName[mapped.canonicalGroup] ?? mapped.inferredName,
-                    roleDescription: mapped.roleDescription
-                ))
-            } else {
-                speakerToGroup[sid] = sid
-                groupCanonicalName[sid] = sid
-                groupMemberIds[sid, default: []].append(sid)
-                speakerProfiles.append(SpeakerProfile(id: sid, inferredName: sid, roleDescription: ""))
-            }
-        }
-
-        var groupDisplayName: [String: String] = [:]
-        for (group, members) in groupMemberIds {
-            let sortedMembers = members.uniqued().sorted(by: TranscriptCompressor.compactSpeakerSort)
-            let name = groupCanonicalName[group] ?? group
-            if name == sortedMembers.joined(separator: "/") {
-                groupDisplayName[group] = name
-            } else {
-                groupDisplayName[group] = "\(name)（\(sortedMembers.joined(separator: "/"))）"
-            }
-        }
+        let resolved = MeetingArtifactFinalizer.resolveSpeakers(
+            drafts: drafts,
+            knownCompactIDs: knownCompactIDs
+        )
 
         let displaySpeakerMap = Self.buildUnifiedDisplaySpeakerMap(
-            profiles: speakerProfiles,
+            profiles: resolved.speakerProfiles,
             knownCompactIDs: Set(knownCompactIDs)
         )
 
         for idx in workingSegments.indices {
             let orig = workingSegments[idx].originalSpeaker
-            let group = speakerToGroup[orig] ?? orig
+            let group = resolved.speakerToGroup[orig] ?? orig
             workingSegments[idx].canonicalGroup = group
-            workingSegments[idx].displaySpeaker = groupDisplayName[group] ?? displaySpeakerMap[orig] ?? orig
+            workingSegments[idx].displaySpeaker = resolved.groupDisplayName[group] ?? displaySpeakerMap[orig] ?? orig
         }
 
         logs.append("")
         logs.append("--- Stage 2: 说话人角色判定与归并 ---")
-        for group in groupCanonicalName.keys.sorted() {
-            let label = groupDisplayName[group] ?? group
+        for group in resolved.groupCanonicalName.keys.sorted() {
+            let label = resolved.groupDisplayName[group] ?? group
             logs.append("  \(group) -> \(label)")
+        }
+        for note in resolved.evidenceNotes {
+            logs.append("  [EVIDENCE] \(note)")
         }
         if !result.mergeNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             logs.append("  说明: \(result.mergeNotes.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
 
         return Stage2AppliedMappings(
-            speakerProfiles: speakerProfiles,
-            groupCanonicalName: groupCanonicalName,
-            groupMemberIds: groupMemberIds,
-            groupDisplayName: groupDisplayName,
+            speakerProfiles: resolved.speakerProfiles,
+            groupCanonicalName: resolved.groupCanonicalName,
+            groupMemberIds: resolved.groupMemberIDs,
+            groupDisplayName: resolved.groupDisplayName,
             displaySpeakerMap: displaySpeakerMap
         )
     }
 
-    // MARK: - Stage 3: Hybrid Merge & Local Reattribution
+    // MARK: - Stage 3: Deterministic Pre-Merge + Sandwich Shard Absorption + Final Coalesce
 
-    private func runStage3MergeRulesWithFallback(
-        turns: [TurnSegment],
-        groupCanonicalName: [String: String],
-        groupMemberIds: [String: [String]],
-        logs: inout [String]
-    ) async -> Stage3MergeRulesResponse {
-        guard turns.count >= 2 else {
-            return Stage3MergeRulesResponse(reassign: [], drop: [], merge: [])
-        }
+    private static let meaningfulShortReplyTokens: [String] = [
+        "好", "对", "行", "不", "没", "可", "是", "同意", "明白", "收到", "确定", "赞同", "反对", "有", "无", "要", "算", "成",
+    ]
+    private static let sandwichTrimSet = CharacterSet.punctuationCharacters
+        .union(.symbols)
+        .union(.whitespacesAndNewlines)
 
-        let groupLegend = groupCanonicalName.keys.sorted().map { group in
-            let members = (groupMemberIds[group] ?? []).uniqued().sorted(by: TranscriptCompressor.compactSpeakerSort)
-            return "- \(group) = \(groupCanonicalName[group] ?? group) (原编号: \(members.joined(separator: "/")))"
-        }.joined(separator: "\n")
-
-        let turnView = turns.map { turn -> String in
-            let startStr = TranscriptCompressor.formatCompactTimestamp(turn.start)
-            let endStr = TranscriptCompressor.formatCompactTimestamp(turn.end)
-            let preview = Self.headTailPreview(
-                turn.text,
-                maxFull: Self.stage3HeadTailMaxFullChars,
-                edge: Self.stage3HeadTailEdgeChars
-            )
-            let lenTag = turn.text.count > Self.stage3HeadTailMaxFullChars ? " | \(turn.text.count)字" : ""
-            return "[T\(turn.id) \(startStr)-\(endStr) \(turn.canonicalGroup)\(lenTag)] \(preview)"
-        }.joined(separator: "\n")
-
-        let systemPrompt = """
-        你是专业的对话轮次规整专家。以下是已完成全局声纹归并和同人短间隔预合并的对话轮次（长段已做首尾截取，保留边界衔接信息）。
-        **只输出极简的局部修正/合并规则 JSON，严禁输出正文。**
-
-        原语规则：
-        1. `reassign`：**局部单句声纹纠偏**。当某个 `T#` 明显是上一句未说完的半句、或语法/语义上显然属于相邻说话人（例如串音误标），将其改派到正确的 `canonicalGroup`（必须是图例中存在的 `G*`）。
-        2. `drop`：删除打断主讲人连续发言的无意义短附和/纯杂音（如夹在长段中间的“嗯嗯”“对”）。保留有实质表态意义的回应（如明确的同意方案、反驳、提问）。
-        3. `merge`：显式指定应合并为同一段的相邻轮次（通常是 `drop` 或 `reassign` 后自然衔接的同一人发言）。
-
-        原则：只修明确错误，宁缺毋滥。严格按 JSON Schema 输出。
-        """
-
-        let userPrompt = """
-        归并组图例：
-        \(groupLegend)
-
-        对话轮次视图（共 \(turns.count) 轮）：
-        \(turnView)
-        """
-
-        let schema = JSONSchemaDefinition(
-            name: "stage3_merge_rules",
-            schema: [
-                "type": .string("object"),
-                "properties": .object([
-                    "reassign": .object([
-                        "type": .string("array"),
-                        "items": .object([
-                            "type": .string("object"),
-                            "properties": .object([
-                                "turnIds": .object(["type": .string("array"), "items": .object(["type": .string("integer")])]),
-                                "toGroup": .object(["type": .string("string")]),
-                                "reason": .object(["type": .string("string")]),
-                            ]),
-                            "required": .array([.string("turnIds"), .string("toGroup"), .string("reason")]),
-                            "additionalProperties": .bool(false),
-                        ]),
-                    ]),
-                    "drop": .object([
-                        "type": .string("array"),
-                        "items": .object([
-                            "type": .string("object"),
-                            "properties": .object([
-                                "turnIds": .object(["type": .string("array"), "items": .object(["type": .string("integer")])]),
-                                "reason": .object(["type": .string("string")]),
-                            ]),
-                            "required": .array([.string("turnIds"), .string("reason")]),
-                            "additionalProperties": .bool(false),
-                        ]),
-                    ]),
-                    "merge": .object([
-                        "type": .string("array"),
-                        "items": .object([
-                            "type": .string("object"),
-                            "properties": .object([
-                                "turnIds": .object(["type": .string("array"), "items": .object(["type": .string("integer")])]),
-                                "reason": .object(["type": .string("string")]),
-                            ]),
-                            "required": .array([.string("turnIds"), .string("reason")]),
-                            "additionalProperties": .bool(false),
-                        ]),
-                    ]),
-                ]),
-                "required": .array([.string("reassign"), .string("drop"), .string("merge")]),
-                "additionalProperties": .bool(false),
-            ]
-        )
-
-        do {
-            return try await client.completeStructured(
-                messages: [
-                    ChatMessage(role: "system", content: systemPrompt),
-                    ChatMessage(role: "user", content: userPrompt),
-                ],
-                schema: schema,
-                temperature: 0.1,
-                stage: "stage3_merge_rules"
-            )
-        } catch is CancellationError {
-            return Stage3MergeRulesResponse(reassign: [], drop: [], merge: [])
-        } catch {
-            logs.append("")
-            logs.append("--- Stage 3B fallback ---")
-            logs.append("Stage 3B LLM 规则调用异常，已降级保留 Step 3A 预合并结果: \(error.localizedDescription)")
-            return Stage3MergeRulesResponse(reassign: [], drop: [], merge: [])
-        }
-    }
-
-    private func applyStage3Rules(
-        _ result: Stage3MergeRulesResponse,
-        preMergedTurns: [TurnSegment],
-        groupCanonicalName: [String: String],
+    private func coalesceTurnsDeterministically(
+        workingSegments: [IndexedSegment],
         groupDisplayName: [String: String],
         logs: inout [String]
     ) -> (finalSegments: [SpeakerSegment], stats: Stage3ApplyStats) {
-        var turns = preMergedTurns
-        let validGroups = Set(groupCanonicalName.keys)
-        var dropApplied = 0
-        var reassignApplied = 0
-        var mergeApplied = 0
-        var skipped = 0
+        var turns = Self.preMergeSegments(
+            workingSegments,
+            maxGapSeconds: Self.stage3PreMergeGapSeconds,
+            maxCharacters: Self.stage3PreMergeMaxChars
+        )
+        let preMergedCount = turns.count
+        var sandwichReassigned = 0
 
         logs.append("")
-        logs.append("--- Stage 3: 混合段落合并与局部声纹纠偏 ---")
-        logs.append("Pre-merged turns: \(preMergedTurns.count)")
+        logs.append("--- Stage 3: 确定性预合并 + 零 Token 夹心碎词回吸 ---")
+        logs.append("Pre-merged turns: \(preMergedCount)")
 
-        // 1. Apply drops
-        for rule in result.drop {
-            for tid in rule.turnIds {
-                guard tid >= 0, tid < turns.count, !turns[tid].dropped else {
-                    skipped += 1
+        let atomicProtected = allProtectedTerms.filter { term in
+            term.count >= 2 && !term.contains(where: { $0 == "（" || $0 == "(" || $0 == "/" })
+        }
+
+        if turns.count >= 3 {
+            for i in 1 ..< (turns.count - 1) {
+                let prev = turns[i - 1]
+                let curr = turns[i]
+                let next = turns[i + 1]
+                guard prev.canonicalGroup == next.canonicalGroup,
+                      curr.canonicalGroup != prev.canonicalGroup else {
                     continue
                 }
-                turns[tid].dropped = true
-                dropApplied += 1
-                logs.append("  [DROP] T\(tid) (\(turns[tid].canonicalGroup)): '\(turns[tid].text.prefix(40))'")
-            }
-        }
-
-        // 2. Apply reassigns
-        for rule in result.reassign {
-            let targetGroup = rule.toGroup.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard validGroups.contains(targetGroup) else {
-                skipped += rule.turnIds.count
-                logs.append("  [SKIP-REASSIGN] invalid toGroup='\(targetGroup)'")
-                continue
-            }
-            for tid in rule.turnIds {
-                guard tid >= 0, tid < turns.count, !turns[tid].dropped else {
-                    skipped += 1
+                let duration = max(0, curr.end - curr.start)
+                guard duration <= 1.0,
+                      (curr.start - prev.end) <= 1.0,
+                      (next.start - curr.end) <= 1.0 else {
                     continue
                 }
-                let prev = turns[tid].canonicalGroup
-                if prev != targetGroup {
-                    turns[tid].canonicalGroup = targetGroup
-                    reassignApplied += 1
-                    logs.append("  [REASSIGN] T\(tid): \(prev) -> \(targetGroup) | '\(turns[tid].text.prefix(40))'")
+                let core = String(curr.text.unicodeScalars.filter { !Self.sandwichTrimSet.contains($0) })
+                guard core.count >= 1, core.count <= 5 else {
+                    continue
                 }
+                if core.rangeOfCharacter(from: CharacterSet(charactersIn: "0123456789")) != nil {
+                    continue
+                }
+                if Self.meaningfulShortReplyTokens.contains(where: { core.contains($0) }) {
+                    continue
+                }
+                if atomicProtected.contains(where: { core.contains($0) }) {
+                    continue
+                }
+                let prevGroup = curr.canonicalGroup
+                turns[i].canonicalGroup = prev.canonicalGroup
+                sandwichReassigned += 1
+                logs.append("  [SANDWICH-REASSIGN] T\(curr.id): \(prevGroup) -> \(prev.canonicalGroup) | '\(curr.text)'")
             }
         }
 
-        // 3. Apply explicit merges (preserving contiguous order)
-        var mergedTurns: [TurnSegment] = []
-        var consumedIds = Set<Int>()
-        var mergeStartMap: [Int: [Int]] = [:]
-        for rule in result.merge {
-            let valid = rule.turnIds.sorted().uniqued().filter { $0 >= 0 && $0 < turns.count && !turns[$0].dropped }
-            if valid.count >= 2, let first = valid.first, mergeStartMap[first] == nil {
-                mergeStartMap[first] = valid
-            }
-        }
-
-        for turn in turns where !turn.dropped {
-            if consumedIds.contains(turn.id) { continue }
-            if let groupIds = mergeStartMap[turn.id] {
-                var acc = turn
-                var joined = 1
-                for otherId in groupIds.dropFirst() {
-                    if !turns[otherId].dropped && !consumedIds.contains(otherId) {
-                        acc.end = max(acc.end, turns[otherId].end)
-                        acc.sourceSegmentIds.append(contentsOf: turns[otherId].sourceSegmentIds)
-                        acc.text = Self.joinChineseSentences(acc.text, turns[otherId].text)
-                        consumedIds.insert(otherId)
-                        joined += 1
-                    }
-                }
-                if joined >= 2 {
-                    mergeApplied += 1
-                    logs.append("  [MERGE] \(groupIds.map { "T\($0)" }.joined(separator: "+")) -> \(acc.canonicalGroup)")
-                }
-                mergedTurns.append(acc)
-            } else {
-                mergedTurns.append(turn)
-            }
-        }
-
-        // 4. Final deterministic coalesce (same canonicalGroup, gap <= 30s, maxChars <= 1200)
         var finalSegments: [SpeakerSegment] = []
         var finalGroups: [String] = []
-        for turn in mergedTurns {
+        for turn in turns {
             let speakerLabel = groupDisplayName[turn.canonicalGroup] ?? turn.canonicalGroup
             if let last = finalSegments.last,
                finalGroups.last == turn.canonicalGroup,
@@ -1205,16 +1098,30 @@ public final class WorkflowPostProcessor: PostProcessor {
             }
         }
 
-        logs.append("Stage 3 summary: \(preMergedTurns.count) -> \(finalSegments.count) turns, drop=\(dropApplied), reassign=\(reassignApplied), merge=\(mergeApplied), skipped=\(skipped)")
+        logs.append("Stage 3 summary: \(preMergedCount) -> \(finalSegments.count) turns, sandwichReassigned=\(sandwichReassigned)")
         return (
             finalSegments: finalSegments,
-            stats: Stage3ApplyStats(
-                dropApplied: dropApplied,
-                reassignApplied: reassignApplied,
-                mergeApplied: mergeApplied,
-                skipped: skipped
-            )
+            stats: Stage3ApplyStats(sandwichReassigned: sandwichReassigned)
         )
+    }
+
+    private func checkDropGuardrail(text: String, duration: Double, maxChars: Int, maxDuration: Double) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > maxChars {
+            return "chars=\(trimmed.count)>\(maxChars)"
+        }
+        if duration > maxDuration {
+            return String(format: "dur=%.2fs>%.1fs", duration, maxDuration)
+        }
+        if trimmed.rangeOfCharacter(from: CharacterSet(charactersIn: "0123456789")) != nil {
+            return "contains digit"
+        }
+        for term in allProtectedTerms where term.count >= 2 {
+            if trimmed.contains(term) {
+                return "contains protected term '\(term)'"
+            }
+        }
+        return nil
     }
 
     // MARK: - Stage 4: Meeting Summary from Clean Proofread Transcript
@@ -1223,14 +1130,14 @@ public final class WorkflowPostProcessor: PostProcessor {
         proofreadText: String,
         compressed: CompressedTranscript,
         speakerProfiles: [SpeakerProfile],
-        displaySpeakerMap: [String: String],
+        canonicalNameMap: [String: String],
         context: RecordingContext,
         language: String
     ) async throws -> SynthesizedSummaryOutput {
         let speakerSummaryLines = Self.formatSpeakerOverview(
             profiles: speakerProfiles,
             knownCompactIDs: Set(compressed.reverseSpeakerMap.keys),
-            displaySpeakerMap: displaySpeakerMap
+            canonicalNameMap: canonicalNameMap
         )
 
         if proofreadText.count <= Self.singlePassSummaryThreshold {
@@ -1242,6 +1149,7 @@ public final class WorkflowPostProcessor: PostProcessor {
 
             ===META===
             {"category":"meeting","title":"...","keyTopics":["..."],"summary":"1. 要点一\\n2. 要点二\\n3. 要点三","actionItems":[{"description":"...","owner":null,"due":null}],"decisions":["..."]}
+            （注：`actionItems.owner` 须与参会角色清单保持一致，仅当原文明确指派给其他人员时使用其原文称呼。）
 
             ===DISCUSSION===
             ### 1. 议题标题 `[MM:SS - MM:SS]`
@@ -1298,16 +1206,19 @@ public final class WorkflowPostProcessor: PostProcessor {
         var discussionParts: [String] = []
         for (idx, chunk) in textChunks.enumerated() {
             let systemPrompt = """
-            你是一位专业的会议纪要专家。请将本段精校对话实录总结为结构化的「主题讨论精要」章节（Markdown）。
+            \(summaryPrompt)
+
+            请仅基于本段精校对话实录输出对应的「主题讨论精要」章节（Markdown 正文，不要输出 ===META===）。
             要求：
             - 按时间顺序与讨论主题使用 `### 议题标题 [MM:SS - MM:SS]` 分章（若发生明显阶段切换请单独分章标明）。
             - 用要点、小标题、关键案例、分歧点与结论呈现，**不要输出全文流水账**。
+            - 统一使用发言人简洁称呼，严禁出现原始编号 `S0`/`S1`… 或附加括号编号 `（S0）`；严禁出现“第N段”、“原ASR为…”、“对照参考词表”等内部校对信息。
             - 严格忠实原文，严禁虚构不存在的数字、结论或待办。
             """
             let part = try await client.completeChat(
                 messages: [
                     ChatMessage(role: "system", content: systemPrompt),
-                    ChatMessage(role: "user", content: "第 \(idx + 1)/\(textChunks.count) 段精校对话实录：\n\(chunk)"),
+                    ChatMessage(role: "user", content: "说话人清单：\n\(speakerSummaryLines)\n\n第 \(idx + 1)/\(textChunks.count) 段精校对话实录：\n\(chunk)"),
                 ],
                 responseFormat: nil,
                 temperature: 0.1,
@@ -1500,7 +1411,7 @@ public final class WorkflowPostProcessor: PostProcessor {
                 .joined(separator: "、")
             parts.append("术语全局纠偏（共命中 \(stage1Stats.totalGlobalHits) 处）：\(top)")
         }
-        parts.append("局部编辑与轮次规整：段内修正 \(stage1Stats.segApplied) 处（跳过 \(stage1Stats.segSkipped) 处），轮次改派 \(stage3Stats.reassignApplied) 处，删除纯杂音附和 \(stage3Stats.dropApplied) 处，显式合并 \(stage3Stats.mergeApplied) 组。")
+        parts.append("局部编辑与轮次规整：段内修正 \(stage1Stats.segApplied) 处（跳过 \(stage1Stats.segSkipped) 处），确定性夹心碎词回吸 \(stage3Stats.sandwichReassigned) 处。")
         return parts.joined(separator: "\n").nilIfEmpty
     }
 
@@ -1538,19 +1449,19 @@ public final class WorkflowPostProcessor: PostProcessor {
     private static func formatSpeakerOverview(
         profiles: [SpeakerProfile],
         knownCompactIDs: Set<String>,
-        displaySpeakerMap: [String: String]
+        canonicalNameMap: [String: String]
     ) -> String {
         var seen = Set<String>()
         var lines: [String] = []
         for profile in profiles {
-            let label = displaySpeakerMap[profile.id] ?? profile.id
+            let label = canonicalNameMap[profile.id] ?? profile.id
             if seen.insert(label).inserted {
                 let role = profile.roleDescription.trimmingCharacters(in: .whitespacesAndNewlines)
                 lines.append(role.isEmpty ? "- \(label)" : "- \(label)：\(role)")
             }
         }
         for id in knownCompactIDs.sorted(by: TranscriptCompressor.compactSpeakerSort) {
-            let label = displaySpeakerMap[id] ?? id
+            let label = canonicalNameMap[id] ?? id
             if seen.insert(label).inserted {
                 lines.append("- \(label)")
             }
@@ -1566,12 +1477,19 @@ public final class WorkflowPostProcessor: PostProcessor {
         return "\(a)\(b)"
     }
 
-    private static func formatTranscriptForSummary(_ segments: [SpeakerSegment]) -> String {
+    private static func formatTranscriptForSummary(
+        _ segments: [SpeakerSegment],
+        knownCompactIDs: Set<String>
+    ) -> String {
         segments.map { seg in
             let start = TranscriptCompressor.formatCompactTimestamp(seg.start)
             let end = TranscriptCompressor.formatCompactTimestamp(seg.end)
             let range = end == start ? start : "\(start) - \(end)"
-            return "[\(range)] \(seg.speaker)：\(seg.text)"
+            let cleanSpeaker = SummarySpeakerSanitizer.stripParentheticalSpeakerIDs(
+                in: seg.speaker,
+                knownCompactIDs: knownCompactIDs
+            )
+            return "[\(range)] \(cleanSpeaker)：\(seg.text)"
         }.joined(separator: "\n")
     }
 
@@ -1668,6 +1586,7 @@ private struct Stage1ApplyStats: Sendable {
 private struct Stage2SpeakerMapping: Decodable, Sendable {
     let speakerId: String
     let canonicalGroup: String
+    let evidence: String?
     let inferredName: String
     let roleDescription: String
 }
@@ -1685,33 +1604,8 @@ private struct Stage2AppliedMappings: Sendable {
     let displaySpeakerMap: [String: String]
 }
 
-private struct Stage3ReassignRule: Decodable, Sendable {
-    let turnIds: [Int]
-    let toGroup: String
-    let reason: String
-}
-
-private struct Stage3DropRule: Decodable, Sendable {
-    let turnIds: [Int]
-    let reason: String
-}
-
-private struct Stage3MergeRule: Decodable, Sendable {
-    let turnIds: [Int]
-    let reason: String
-}
-
-private struct Stage3MergeRulesResponse: Decodable, Sendable {
-    let reassign: [Stage3ReassignRule]
-    let drop: [Stage3DropRule]
-    let merge: [Stage3MergeRule]
-}
-
 private struct Stage3ApplyStats: Sendable {
-    let dropApplied: Int
-    let reassignApplied: Int
-    let mergeApplied: Int
-    let skipped: Int
+    let sandwichReassigned: Int
 }
 
 private struct SummaryMetaResponse: Decodable, Sendable {

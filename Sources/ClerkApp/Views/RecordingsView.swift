@@ -330,7 +330,10 @@ struct RecordingsView: View {
                 Divider()
             }
 
-            if !viewModel.pendingCloudRecordings.isEmpty {
+            if viewModel.isWaitingForVoiceMemosDirectory {
+                voiceMemosDirectoryMissingBanner
+                Divider()
+            } else if !viewModel.pendingCloudRecordings.isEmpty {
                 cloudPendingBanner(viewModel.pendingCloudRecordings)
                 Divider()
             } else if let feedback = viewModel.lastScanFeedback, !feedback.isEmpty {
@@ -761,6 +764,44 @@ struct RecordingsView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
         .background(Color.secondary.opacity(0.06))
+    }
+
+    private var voiceMemosDirectoryMissingBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "folder.badge.questionmark")
+                .font(.title3)
+                .foregroundStyle(.orange)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("尚未检测到本机「语音备忘录」目录")
+                    .font(.subheadline.weight(.semibold))
+                Text("请前往「系统设置 → Apple 账户 → iCloud → 语音备忘录」开启同步，或打开本机「语音备忘录」新建一条录音。目录就绪后会自动识别新录音（历史存量默认跳过，不打扰）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Button("打开语音备忘录") {
+                    viewModel.openVoiceMemosApp()
+                }
+                .buttonStyle(.clerkSecondary)
+                .controlSize(.small)
+
+                Button("立即扫描") {
+                    Task { await viewModel.manualRescan() }
+                }
+                .buttonStyle(.clerkPrimary)
+                .controlSize(.small)
+                .disabled(viewModel.isRescanning)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.08))
     }
 
     private func cloudPendingBanner(_ items: [CloudPendingRecording]) -> some View {

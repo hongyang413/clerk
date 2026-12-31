@@ -268,6 +268,62 @@ struct UnixSocketIPCTests {
         let contents = try FileManager.default.contentsOfDirectory(atPath: debugDir.path)
         #expect(contents.allSatisfy { $0.hasSuffix(".log") })
     }
+
+    @Test("MlxQwen3ASRProvider reloads when model or enableForcedAligner changes and reports real loadedModelNames")
+    func asrProviderReloadsOnConfigChange() async throws {
+        actor TrackingASRBackend: MlxASRBackend {
+            var loads: [(modelID: String, aligner: Bool)] = []
+            func load(modelsDirectory: URL, modelID: String, enableForcedAligner: Bool) async throws {
+                loads.append((modelID: modelID, aligner: enableForcedAligner))
+            }
+            func unload() async {}
+            func transcribe(wavURL: URL, options: ASROptions) async throws -> TranscriptResult {
+                TranscriptResult(language: "zh", duration: 10, segments: [])
+            }
+        }
+
+        let tempModels = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-asr-reload-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempModels) }
+
+        let backend = TrackingASRBackend()
+        let provider = MlxQwen3ASRProvider(modelsDirectory: tempModels, bundledModelsDirectory: nil, backend: backend)
+
+        #expect(await provider.loadedModelNames().isEmpty)
+
+        _ = try await provider.transcribe(
+            wavURL: URL(fileURLWithPath: "/tmp/a.wav"),
+            options: ASROptions(provider: "mlx-qwen3-asr", model: "qwen3-asr-0.6b-8bit", language: "zh", enableForcedAligner: false)
+        )
+        #expect(await provider.loadedModelNames() == ["qwen3-asr-0.6b-8bit"])
+        #expect(await backend.loads.count == 1)
+
+        // Same config should NOT reload
+        _ = try await provider.transcribe(
+            wavURL: URL(fileURLWithPath: "/tmp/a.wav"),
+            options: ASROptions(provider: "mlx-qwen3-asr", model: "qwen3-asr-0.6b-8bit", language: "zh", enableForcedAligner: false)
+        )
+        #expect(await backend.loads.count == 1)
+
+        // Switching enableForcedAligner MUST reload
+        _ = try await provider.transcribe(
+            wavURL: URL(fileURLWithPath: "/tmp/a.wav"),
+            options: ASROptions(provider: "mlx-qwen3-asr", model: "qwen3-asr-0.6b-8bit", language: "zh", enableForcedAligner: true)
+        )
+        #expect(await backend.loads.count == 2)
+        #expect(await provider.loadedModelNames() == ["qwen3-asr-0.6b-8bit", "qwen3-forced-aligner-0.6b-8bit"])
+
+        // Switching model MUST reload
+        _ = try await provider.transcribe(
+            wavURL: URL(fileURLWithPath: "/tmp/a.wav"),
+            options: ASROptions(provider: "mlx-qwen3-asr", model: "qwen3-asr-1.7b-8bit", language: "zh", enableForcedAligner: true)
+        )
+        #expect(await backend.loads.count == 3)
+        #expect(await provider.loadedModelNames() == ["qwen3-asr-1.7b-8bit", "qwen3-forced-aligner-0.6b-8bit"])
+
+        await provider.unload()
+        #expect(await provider.loadedModelNames().isEmpty)
+    }
 }
 
 private final class ShutdownFlag: @unchecked Sendable {

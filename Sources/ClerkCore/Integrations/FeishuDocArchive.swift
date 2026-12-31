@@ -3,6 +3,7 @@ import Foundation
 public final class FeishuDocArchive: ArchiveTarget, Sendable {
     public let id = "feishu_doc"
     public let displayName = "飞书云文档"
+    public var requiresAISummary: Bool { true }
 
     public let authClient: FeishuAuthClient
     public let rootFolderToken: String
@@ -56,6 +57,9 @@ public final class FeishuDocArchive: ArchiveTarget, Sendable {
     }
 
     public func archive(artifact: MeetingArtifact) async throws -> ArchiveRecord {
+        guard artifact.hasAISummary else {
+            throw IntegrationError.invalidConfiguration("该录音暂无 AI 会议总结，请先完成 AI 总结后再推送到飞书")
+        }
         let target = try resolvedArchiveTarget()
         _ = try await authClient.tenantAccessToken()
 
@@ -368,6 +372,18 @@ public final class FeishuDocArchive: ArchiveTarget, Sendable {
                 )
                 if let createdBlockID = created.first?.blockID, !createdBlockID.isEmpty, !children.isEmpty {
                     try await writeNodes(children, documentID: documentID, parentBlockID: createdBlockID)
+                    if (block.blockType == 19 || block.blockType == 34),
+                       let defaultChildCount = created.first?.children?.count,
+                       defaultChildCount > 0 {
+                        // Feishu auto-inserts a default empty text block inside Callout/Quote containers.
+                        // Delete it only AFTER real child blocks have been appended so the container is never empty.
+                        try? await deleteChildrenRange(
+                            documentID: documentID,
+                            parentBlockID: createdBlockID,
+                            startIndex: 0,
+                            endIndex: defaultChildCount
+                        )
+                    }
                 }
 
             case let .table(headers, rows):
@@ -435,6 +451,26 @@ public final class FeishuDocArchive: ArchiveTarget, Sendable {
             body: AppendBlocksRequest(children: blocks)
         )
         return response.data?.children ?? []
+    }
+
+    private func deleteChildrenRange(
+        documentID: String,
+        parentBlockID: String,
+        startIndex: Int,
+        endIndex: Int
+    ) async throws {
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent(
+                "open-apis/docx/v1/documents/\(documentID)/blocks/\(parentBlockID)/children/batch_delete"
+            ),
+            resolvingAgainstBaseURL: false
+        )!
+        components.queryItems = [URLQueryItem(name: "document_revision_id", value: "-1")]
+        let _: BatchDeleteChildrenResponse = try await sendFeishuRequest(
+            url: components.url!,
+            method: "DELETE",
+            body: BatchDeleteChildrenRequest(startIndex: startIndex, endIndex: endIndex)
+        )
     }
 
     func buildBodyBlocks(artifact: MeetingArtifact) -> [FeishuDocxBlock] {
@@ -750,9 +786,11 @@ private struct AppendBlocksResponse: Decodable, FeishuAPIResponse {
         }
         struct CreatedBlock: Decodable {
             let blockID: String?
+            let children: [String]?
             let table: CreatedTable?
             enum CodingKeys: String, CodingKey {
                 case blockID = "block_id"
+                case children
                 case table
             }
         }
@@ -761,6 +799,21 @@ private struct AppendBlocksResponse: Decodable, FeishuAPIResponse {
     let code: Int
     let msg: String
     let data: DataPayload?
+}
+
+private struct BatchDeleteChildrenRequest: Encodable {
+    let startIndex: Int
+    let endIndex: Int
+
+    enum CodingKeys: String, CodingKey {
+        case startIndex = "start_index"
+        case endIndex = "end_index"
+    }
+}
+
+private struct BatchDeleteChildrenResponse: Decodable, FeishuAPIResponse {
+    let code: Int
+    let msg: String
 }
 
 // MARK: - Feishu Docx Renderer

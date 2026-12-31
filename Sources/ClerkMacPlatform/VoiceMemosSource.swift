@@ -78,6 +78,7 @@ public struct DirectoryEntrySummary: Sendable, Equatable {
 public struct VoiceMemosScanReport: Sendable, Equatable {
     public let scannedAt: Date
     public let recordingsDirectoryPath: String
+    public let directoryExists: Bool
     public let totalDirectoryEntries: Int
     public let totalDatabaseRecords: Int
     public let activeDatabaseRecords: Int
@@ -93,6 +94,7 @@ public struct VoiceMemosScanReport: Sendable, Equatable {
     public init(
         scannedAt: Date = Date(),
         recordingsDirectoryPath: String,
+        directoryExists: Bool = true,
         totalDirectoryEntries: Int,
         totalDatabaseRecords: Int,
         activeDatabaseRecords: Int,
@@ -103,6 +105,7 @@ public struct VoiceMemosScanReport: Sendable, Equatable {
     ) {
         self.scannedAt = scannedAt
         self.recordingsDirectoryPath = recordingsDirectoryPath
+        self.directoryExists = directoryExists
         self.totalDirectoryEntries = totalDirectoryEntries
         self.totalDatabaseRecords = totalDatabaseRecords
         self.activeDatabaseRecords = activeDatabaseRecords
@@ -118,6 +121,7 @@ public struct VoiceMemosScanReport: Sendable, Equatable {
             "=== Voice Memos Scan Report ===",
             "Scanned At: \(formatter.string(from: scannedAt))",
             "Directory: \(recordingsDirectoryPath)",
+            "Directory Exists: \(directoryExists)",
             "Directory Entries: \(totalDirectoryEntries)",
             "CloudRecordings.db Total: \(totalDatabaseRecords), Active (non-deleted): \(activeDatabaseRecords)",
             "Discovered Audio Files: \(discovered.count) (active: \(activeDiscoveredCount))",
@@ -186,6 +190,7 @@ public struct VoiceMemosScanReport: Sendable, Equatable {
             "=== Voice Memos Scan Report (Redacted) ===",
             "Scanned At: \(formatter.string(from: scannedAt))",
             "Directory: \(redactedDir)",
+            "Directory Exists: \(directoryExists)",
             "Directory Entries: \(totalDirectoryEntries)",
             "CloudRecordings.db Total: \(totalDatabaseRecords), Active (non-deleted): \(activeDatabaseRecords)",
             "Discovered Audio Files: \(discovered.count) (active: \(activeDiscoveredCount))",
@@ -350,6 +355,7 @@ public actor VoiceMemosSource: AudioSource {
             )
             return VoiceMemosScanReport(
                 recordingsDirectoryPath: recordingsDirectory.path,
+                directoryExists: false,
                 totalDirectoryEntries: 0,
                 totalDatabaseRecords: dbRecords.count,
                 activeDatabaseRecords: activeDBRecords.count,
@@ -566,6 +572,7 @@ public actor VoiceMemosSource: AudioSource {
 
         return VoiceMemosScanReport(
             recordingsDirectoryPath: recordingsDirectory.path,
+            directoryExists: true,
             totalDirectoryEntries: contents.count,
             totalDatabaseRecords: dbRecords.count,
             activeDatabaseRecords: activeDBRecords.count,

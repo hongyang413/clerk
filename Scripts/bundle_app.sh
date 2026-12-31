@@ -17,6 +17,7 @@ CONFIGURATION="${CONFIGURATION:-release}"
 APP_VERSION="${APP_VERSION:-}"
 CREATE_DMG="${CREATE_DMG:-0}"
 DMG_ONLY="${DMG_ONLY:-0}"
+ALLOW_RELEASED_VERSION="${ALLOW_RELEASED_VERSION:-0}"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/Clerk.app"
 DEFAULT_BUNDLED_MODELS_DIR="${ROOT_DIR}/Resources/BundledModels"
@@ -35,7 +36,10 @@ Options:
   --dmg-only             Skip Swift build/app assembly and package the existing dist/Clerk.app
                          into .dmg + .sha256.
   --version <ver>        Version string for CFBundleShortVersionString and DMG filename
-                         (default: 1.0.7; leading 'v' is normalized automatically).
+                         (default: 1.0.8; leading 'v' is normalized automatically).
+  --allow-released-version
+                         Allow building an already-released git tag version even if HEAD
+                         differs or the working tree has tracked changes.
   --sign <identity>      Code signing identity (e.g. "Clerk Local Dev", "Developer ID Application: ...",
                          "-" for ad-hoc, or "none" to skip signing).
   -h, --help             Show this help message.
@@ -46,6 +50,7 @@ Environment variables:
   APP_VERSION            Alternative way to specify --version
   CREATE_DMG             Set to 1 to also create .dmg and .sha256
   DMG_ONLY               Set to 1 to skip build and only create .dmg and .sha256
+  ALLOW_RELEASED_VERSION Set to 1 to bypass the released-version tag guard
   SCRATCH_PATH           SwiftPM scratch path (default: /tmp/clerk-build-native when native ML enabled)
   EMBED_MODELS_DIR       Alternative way to specify --embed-models directory
   CODESIGN_IDENTITY      Alternative way to specify --sign identity (auto-detects "Clerk Local Dev"
@@ -109,6 +114,10 @@ while [[ $# -gt 0 ]]; do
             fi
             shift
             ;;
+        --allow-released-version)
+            ALLOW_RELEASED_VERSION=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -124,13 +133,33 @@ done
 if [[ "${DMG_ONLY}" == "1" && -z "${APP_VERSION}" && -f "${APP_BUNDLE}/Contents/Info.plist" ]]; then
     APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_BUNDLE}/Contents/Info.plist" 2>/dev/null || true)"
 fi
-APP_VERSION="${APP_VERSION:-1.0.7}"
+APP_VERSION="${APP_VERSION:-1.0.8}"
 CLEAN_VERSION="${APP_VERSION#v}"
 if [[ -z "${CLEAN_VERSION}" ]]; then
     echo "Error: Invalid version '${APP_VERSION}'" >&2
     exit 1
 fi
 TAG_VERSION="v${CLEAN_VERSION}"
+
+if [[ "${ALLOW_RELEASED_VERSION}" != "1" ]] && git -C "${ROOT_DIR}" rev-parse --verify --quiet "refs/tags/${TAG_VERSION}" >/dev/null; then
+    TAG_COMMIT="$(git -C "${ROOT_DIR}" rev-list -n 1 "refs/tags/${TAG_VERSION}" 2>/dev/null || true)"
+    HEAD_COMMIT="$(git -C "${ROOT_DIR}" rev-parse HEAD 2>/dev/null || true)"
+    TRACKED_DIRTY="$(git -C "${ROOT_DIR}" status --porcelain --untracked-files=no 2>/dev/null || true)"
+    if [[ "${HEAD_COMMIT}" != "${TAG_COMMIT}" || -n "${TRACKED_DIRTY}" ]]; then
+        NEXT_VERSION=""
+        if [[ "${CLEAN_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            NEXT_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+        fi
+        echo "Error: Version ${TAG_VERSION} has already been released as a git tag, and the working tree or HEAD has newer changes." >&2
+        if [[ -n "${NEXT_VERSION}" ]]; then
+            echo "Bump the version instead of overwriting ${TAG_VERSION}, e.g. --version ${NEXT_VERSION}" >&2
+        else
+            echo "Bump the version instead of overwriting ${TAG_VERSION}." >&2
+        fi
+        echo "Pass --allow-released-version (or ALLOW_RELEASED_VERSION=1) only if you intentionally need to rebuild ${TAG_VERSION}." >&2
+        exit 1
+    fi
+fi
 
 if [[ "${DMG_ONLY}" != "1" ]]; then
 
@@ -313,7 +342,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>${CLEAN_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>

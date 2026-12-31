@@ -124,6 +124,9 @@ public enum DefaultAIPrompts {
        - 若会议中途发生明显阶段切换（如领导离场后团队复盘、切换议题），需单独分章并在标题中标明。
        - **这不是全文转写流水账，而是经过结构化总结的内容**：用简洁的要点列表、小标题、关键案例/类比、分歧点和结论呈现各方观点与推进逻辑，保留核心论据、数字与责任分工。
        - 所有时间戳必须严格对应原文区间；严禁虚构原文不存在的结论、数字、承诺或待办事项。
+    8. 称呼统一与纯净度要求：
+       - **称呼统一与正文去编号**：`summary`、`actionItems`（含 `description` 与 `owner`）、`decisions`、`discussionMarkdown` 中统一使用参会角色清单确定的简洁称呼或原文明确提及的责任人姓名，**严禁直接出现原始说话人编号 `S0`/`S1`… 或附加括号编号 `（S0）`、`（S2/S3）`**；同一人在角色清单、摘要、待办与讨论精要中的称呼必须保持一致，不得在待办中擅自改换岗位名称。
+       - **禁止暴露内部校对过程**：严禁在总结正文中出现“第N段”、“原ASR为…”、“对照参考词表确认”、“声纹归并/漂移”等内部转写与推理过程描述。
     """
 }
 
@@ -516,6 +519,7 @@ public struct AIConfig: Codable, Sendable, Equatable {
     public var customDialoguePrompt: String?
     public var customSummaryPrompt: String?
     public var domainGlossary: [String]
+    public var allowArchiveReadAccess: Bool
     public var providerProfiles: [String: AIProviderProfile]
 
     enum CodingKeys: String, CodingKey {
@@ -528,6 +532,7 @@ public struct AIConfig: Codable, Sendable, Equatable {
         case customDialoguePrompt
         case customSummaryPrompt
         case domainGlossary
+        case allowArchiveReadAccess
         case providerProfiles
     }
 
@@ -541,6 +546,7 @@ public struct AIConfig: Codable, Sendable, Equatable {
         customDialoguePrompt: String? = nil,
         customSummaryPrompt: String? = nil,
         domainGlossary: [String] = [],
+        allowArchiveReadAccess: Bool = true,
         providerProfiles: [String: AIProviderProfile] = [:]
     ) {
         self.executionMode = executionMode
@@ -552,6 +558,7 @@ public struct AIConfig: Codable, Sendable, Equatable {
         self.customDialoguePrompt = customDialoguePrompt
         self.customSummaryPrompt = customSummaryPrompt
         self.domainGlossary = Self.normalizeGlossaryEntries(domainGlossary)
+        self.allowArchiveReadAccess = allowArchiveReadAccess
         self.providerProfiles = providerProfiles
     }
 
@@ -575,6 +582,8 @@ public struct AIConfig: Codable, Sendable, Equatable {
         self.domainGlossary = Self.normalizeGlossaryEntries(
             try container.decodeIfPresent([String].self, forKey: .domainGlossary) ?? defaults.domainGlossary
         )
+        self.allowArchiveReadAccess = try container.decodeIfPresent(Bool.self, forKey: .allowArchiveReadAccess)
+            ?? self.localAgent.allowArchiveReadAccess
         var profiles = try container.decodeIfPresent([String: AIProviderProfile].self, forKey: .providerProfiles) ?? [:]
         if !container.contains(.providerProfiles) {
             let trimmedModel = self.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -819,7 +828,7 @@ public struct ClerkConfig: Codable, Sendable, Equatable {
         self.asrLanguage = asrLanguage
         self.enableForcedAligner = enableForcedAligner
         self.diarizationEnabled = diarizationEnabled
-        self.diarizationProvider = diarizationProvider
+        self.diarizationProvider = Self.normalizedDiarizationProvider(diarizationProvider)
         self.shortRecordingDiarizationThresholdSeconds = shortRecordingDiarizationThresholdSeconds
         self.localOnlyMode = localOnlyMode
         self.workerSocketPath = workerSocketPath
@@ -863,7 +872,9 @@ public struct ClerkConfig: Codable, Sendable, Equatable {
         self.asrLanguage = try container.decodeIfPresent(String.self, forKey: .asrLanguage) ?? defaults.asrLanguage
         self.enableForcedAligner = try container.decodeIfPresent(Bool.self, forKey: .enableForcedAligner) ?? defaults.enableForcedAligner
         self.diarizationEnabled = try container.decodeIfPresent(Bool.self, forKey: .diarizationEnabled) ?? defaults.diarizationEnabled
-        self.diarizationProvider = try container.decodeIfPresent(String.self, forKey: .diarizationProvider) ?? defaults.diarizationProvider
+        self.diarizationProvider = Self.normalizedDiarizationProvider(
+            try container.decodeIfPresent(String.self, forKey: .diarizationProvider) ?? defaults.diarizationProvider
+        )
         self.shortRecordingDiarizationThresholdSeconds = try container.decodeIfPresent(Double.self, forKey: .shortRecordingDiarizationThresholdSeconds) ?? defaults.shortRecordingDiarizationThresholdSeconds
         self.localOnlyMode = try container.decodeIfPresent(Bool.self, forKey: .localOnlyMode) ?? defaults.localOnlyMode
         self.workerSocketPath = try container.decodeIfPresent(String.self, forKey: .workerSocketPath) ?? defaults.workerSocketPath
@@ -873,6 +884,16 @@ public struct ClerkConfig: Codable, Sendable, Equatable {
         self.modelMirror = try container.decodeIfPresent(ModelMirrorPreset.self, forKey: .modelMirror) ?? defaults.modelMirror
         self.customModelMirrorURL = try container.decodeIfPresent(String.self, forKey: .customModelMirrorURL) ?? defaults.customModelMirrorURL
         self.debugModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .debugModeEnabled) ?? defaults.debugModeEnabled
+    }
+
+    public static let defaultDiarizationProvider = "speech-swift-argmax"
+
+    public static func normalizedDiarizationProvider(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.lowercased() == "fluidaudio" {
+            return defaultDiarizationProvider
+        }
+        return trimmed
     }
 
     public var enabledPushProviders: [PushProvider] {

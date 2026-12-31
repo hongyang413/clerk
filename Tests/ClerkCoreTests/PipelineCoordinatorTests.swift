@@ -81,12 +81,14 @@ private actor MockPostProcessor: PostProcessor {
 private actor MockArchiveTarget: ArchiveTarget {
     let id: String
     let displayName: String
+    let requiresAISummary: Bool
     var shouldFail: Bool
     var callCount = 0
 
-    init(id: String, displayName: String, shouldFail: Bool = false) {
+    init(id: String, displayName: String, requiresAISummary: Bool = false, shouldFail: Bool = false) {
         self.id = id
         self.displayName = displayName
+        self.requiresAISummary = requiresAISummary
         self.shouldFail = shouldFail
     }
 
@@ -568,5 +570,136 @@ struct PipelineCoordinatorTests {
         #expect(await feishuArchive.callCount == 2)
         #expect(await localDirExport.callCount == 2)
         #expect(await feishuNotifierCounter.count == 2)
+    }
+
+    @Test("Skips Feishu doc and bot card on local-only recording without failing")
+    func skipsFeishuTargetsWhenNoAISummary() async throws {
+        struct RecordingNotifier: Notifier {
+            let id: String
+            let displayName: String
+            let onNotify: @Sendable () async -> Void
+            func validateConfig() async throws {}
+            func notify(artifact: MeetingArtifact, archives: [ArchiveRecord]) async throws {
+                await onNotify()
+            }
+            func sendTest() async throws {}
+        }
+        actor Counter {
+            var count = 0
+            func inc() { count += 1 }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-feishu-skip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceFile = tempDir.appendingPathComponent("local_only.m4a")
+        try Data("AUDIO".utf8).write(to: sourceFile)
+
+        let stateStore = try SQLiteStateStore(databaseURL: tempDir.appendingPathComponent("state.sqlite"))
+        let localArchive = MockArchiveTarget(id: "local_markdown", displayName: "Local")
+        let feishuArchive = MockArchiveTarget(id: "feishu_doc", displayName: "Feishu", requiresAISummary: true)
+        let localDirExport = MockArchiveTarget(id: LocalDirectoryArchive.channelID, displayName: "本地目录", requiresAISummary: true)
+        let notifierCount = Counter()
+        let feishuNotifier = RecordingNotifier(
+            id: "feishu_bot_card",
+            displayName: "飞书消息",
+            onNotify: { await notifierCount.inc() }
+        )
+
+        let coordinator = PipelineCoordinator(
+            stateStore: stateStore,
+            configProvider: { ClerkConfig() },
+            normalizer: MockAudioNormalizer(duration: 12.0),
+            workerClient: MockWorkerClient(),
+            postProcessor: PassthroughPostProcessor(),
+            archiveTargets: [localArchive, feishuArchive, localDirExport],
+            notifiers: [feishuNotifier],
+            stagingDirectory: tempDir.appendingPathComponent("staging"),
+            artifactsDirectory: tempDir.appendingPathComponent("artifacts")
+        )
+
+        let audio = DiscoveredAudio(
+            sourceID: "vm-feishu-skip",
+            fileURL: sourceFile,
+            title: "Local Only Feishu Skip",
+            recordedAt: Date(),
+            contentHash: "hash_feishu_skip"
+        )
+        let rec = try await coordinator.enqueue(audio)!
+        await coordinator.drainQueue()
+
+        let doneRec = try await stateStore.recording(id: rec.id)
+        #expect(doneRec?.status == .done)
+        #expect(await localArchive.callCount == 1)
+        #expect(await feishuArchive.callCount == 0)
+        #expect(await localDirExport.callCount == 0)
+        #expect(await notifierCount.count == 0)
+    }
+
+    @Test("initializeDeferredBaseline ignores historical recordings and enqueues post-cutoff recordings")
+    func initializeDeferredBaselineSplitsByCutoff() async throws {
+        struct StaticAudioSource: AudioSource {
+            let id = "static_test"
+            let items: [DiscoveredAudio]
+            func startWatching(onEvent: @escaping @Sendable (AudioSourceEvent) -> Void) async throws {}
+            func stopWatching() async {}
+            func scanSnapshot() async throws -> [DiscoveredAudio] { items }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk-deferred-baseline-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let oldFile = tempDir.appendingPathComponent("old.m4a")
+        let newFile = tempDir.appendingPathComponent("new.m4a")
+        try Data("OLD".utf8).write(to: oldFile)
+        try Data("NEW".utf8).write(to: newFile)
+
+        let cutoff = Date(timeIntervalSince1970: 1_765_000_000)
+        let oldAudio = DiscoveredAudio(
+            sourceID: "vm-old",
+            fileURL: oldFile,
+            title: "Old Recording",
+            recordedAt: cutoff.addingTimeInterval(-3600),
+            contentHash: "hash_old"
+        )
+        let newAudio = DiscoveredAudio(
+            sourceID: "vm-new",
+            fileURL: newFile,
+            title: "New Recording",
+            recordedAt: cutoff.addingTimeInterval(60),
+            contentHash: "hash_new"
+        )
+
+        let stateStore = try SQLiteStateStore(databaseURL: tempDir.appendingPathComponent("state.sqlite"))
+        let coordinator = PipelineCoordinator(
+            stateStore: stateStore,
+            configProvider: { ClerkConfig() },
+            normalizer: MockAudioNormalizer(duration: 12.0),
+            workerClient: MockWorkerClient(),
+            postProcessor: PassthroughPostProcessor(),
+            archiveTargets: [MockArchiveTarget(id: "local_markdown", displayName: "Local")],
+            notifiers: [],
+            stagingDirectory: tempDir.appendingPathComponent("staging"),
+            artifactsDirectory: tempDir.appendingPathComponent("artifacts")
+        )
+
+        let result = try await coordinator.initializeDeferredBaseline(
+            using: StaticAudioSource(items: [oldAudio, newAudio]),
+            cutoffDate: cutoff
+        )
+        await coordinator.drainQueue()
+
+        #expect(result.ignoredCount == 1)
+        #expect(result.enqueuedCount == 1)
+        #expect(try await stateStore.hasInitializedBaseline() == true)
+
+        let oldRec = try await stateStore.findRecording(sourcePath: oldFile.path, contentHash: "hash_old")
+        let newRec = try await stateStore.findRecording(sourcePath: newFile.path, contentHash: "hash_new")
+        #expect(oldRec?.status == .ignoredExisting)
+        #expect(newRec?.status == .done)
     }
 }

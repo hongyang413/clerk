@@ -129,4 +129,106 @@ struct IntegrationsOpenAIClientTests {
         }
         #expect(attempts.withLock { $0 } == 1)
     }
+
+    @Test func thinkingParametersMapPerProviderAndFinishReasonIsRecorded() async throws {
+        let deepSeekURL = URL(string: "https://api.deepseek.com/v1")!
+        let dsDisabled = OpenAICompatibleClient.thinkingParameters(for: .disabled, baseURL: deepSeekURL, model: "deepseek-flash")
+        #expect(dsDisabled.thinking?.type == "disabled")
+        #expect(dsDisabled.reasoningEffort == nil)
+        #expect(dsDisabled.enableThinking == nil)
+
+        let dsLow = OpenAICompatibleClient.thinkingParameters(for: .low, baseURL: deepSeekURL, model: "deepseek-flash")
+        #expect(dsLow.thinking?.type == "enabled")
+        #expect(dsLow.reasoningEffort == "low")
+        #expect(dsLow.enableThinking == nil)
+
+        let dsDefault = OpenAICompatibleClient.thinkingParameters(for: .default, baseURL: deepSeekURL, model: "deepseek-flash")
+        #expect(dsDefault.thinking == nil && dsDefault.reasoningEffort == nil && dsDefault.enableThinking == nil)
+
+        let volcURL = URL(string: "https://ark.cn-beijing.volces.com/api/v3")!
+        #expect(OpenAICompatibleClient.thinkingParameters(for: .disabled, baseURL: volcURL, model: "ep-1").thinking?.type == "disabled")
+        #expect(OpenAICompatibleClient.thinkingParameters(for: .low, baseURL: volcURL, model: "ep-1").reasoningEffort == "low")
+
+        let dashURL = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1")!
+        #expect(OpenAICompatibleClient.thinkingParameters(for: .disabled, baseURL: dashURL, model: "qwen-plus").enableThinking == false)
+        #expect(OpenAICompatibleClient.thinkingParameters(for: .low, baseURL: dashURL, model: "qwen-plus").enableThinking == nil)
+
+        let openAIURL = URL(string: "https://api.openai.com/v1")!
+        #expect(OpenAICompatibleClient.thinkingParameters(for: .disabled, baseURL: openAIURL, model: "o3-mini").reasoningEffort == "low")
+        #expect(OpenAICompatibleClient.thinkingParameters(for: .low, baseURL: openAIURL, model: "gpt-4o-mini").reasoningEffort == nil)
+
+        let customURL = URL(string: "https://my-proxy.internal/v1")!
+        let customParams = OpenAICompatibleClient.thinkingParameters(for: .disabled, baseURL: customURL, model: "deepseek-flash")
+        #expect(customParams.thinking == nil && customParams.reasoningEffort == nil && customParams.enableThinking == nil)
+
+        let recordedFinishReason = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let session = MockURLProtocol.makeSession { request in
+            return try MockURLProtocol.jsonResponse(
+                url: request.url!,
+                jsonObject: [
+                    "choices": [
+                        [
+                            "message": ["content": "truncated-reply"],
+                            "finish_reason": "length",
+                        ]
+                    ]
+                ]
+            )
+        }
+        let client = try OpenAICompatibleClient(
+            baseURLString: "https://api.deepseek.com/v1",
+            apiKey: "sk-test",
+            model: "deepseek-flash",
+            session: session,
+            maxRetries: 0,
+            onExchange: { ex in recordedFinishReason.withLock { $0 = ex.finishReason } }
+        )
+        _ = try await client.completeChat(messages: [ChatMessage(role: "user", content: "hi")], thinkingMode: .disabled)
+        #expect(recordedFinishReason.withLock { $0 } == "length")
+    }
+
+    @Test func thinkingModeFallsBackAutomaticallyOnHTTP400() async throws {
+        let capturedBodies = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let session = MockURLProtocol.makeSession { request in
+            let body = MockURLProtocol.requestBodyData(from: request).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let attempt = capturedBodies.withLock { arr -> Int in
+                arr.append(body)
+                return arr.count
+            }
+            if attempt == 1 {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    statusCode: 400,
+                    jsonObject: ["error": ["message": "unknown field: thinking"]]
+                )
+            }
+            return try MockURLProtocol.jsonResponse(
+                url: request.url!,
+                jsonObject: [
+                    "choices": [
+                        [
+                            "message": ["content": "ok-after-400-fallback"],
+                            "finish_reason": "stop",
+                        ]
+                    ]
+                ]
+            )
+        }
+        let client = try OpenAICompatibleClient(
+            baseURLString: "https://api.deepseek.com/v1",
+            apiKey: "sk-test",
+            model: "deepseek-flash",
+            session: session,
+            maxRetries: 0
+        )
+        let reply = try await client.completeChat(
+            messages: [ChatMessage(role: "user", content: "hi")],
+            thinkingMode: .disabled
+        )
+        #expect(reply == "ok-after-400-fallback")
+        let bodies = capturedBodies.withLock { $0 }
+        #expect(bodies.count == 2)
+        #expect(bodies[0].contains("\"thinking\""))
+        #expect(!bodies[1].contains("\"thinking\""))
+    }
 }

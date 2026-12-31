@@ -36,7 +36,11 @@ public actor MlxQwen3ASRProvider: ASRProvider {
     private let modelsDirectory: URL
     private let bundledModelsDirectory: URL?
     private let backend: any MlxASRBackend
-    private var isLoaded = false
+    private var loadedModelID: String?
+    private var loadedForcedAligner: Bool?
+
+    private static let defaultModelID = "qwen3-asr-1.7b-8bit"
+    private static let forcedAlignerModelID = "qwen3-forced-aligner-0.6b-8bit"
 
     public init(
         modelsDirectory: URL = WorkerProcessManager.defaultModelsDirectory,
@@ -58,37 +62,47 @@ public actor MlxQwen3ASRProvider: ASRProvider {
     }
 
     public func load() async throws {
-        try await load(modelID: "qwen3-asr-1.7b-8bit", enableForcedAligner: true)
+        try await load(modelID: Self.defaultModelID, enableForcedAligner: true)
     }
 
     public func load(modelID: String, enableForcedAligner: Bool) async throws {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModelID = trimmed.isEmpty ? Self.defaultModelID : trimmed
         let manager = ModelManager(
             modelsDirectory: modelsDirectory,
             bundledModelsDirectory: bundledModelsDirectory
         )
-        let resolvedRoot = manager.resolveModelDirectory(for: modelID)?.url.deletingLastPathComponent() ?? modelsDirectory
+        let resolvedRoot = manager.resolveModelDirectory(for: resolvedModelID)?.url.deletingLastPathComponent() ?? modelsDirectory
         try await backend.load(
             modelsDirectory: resolvedRoot,
-            modelID: modelID,
+            modelID: resolvedModelID,
             enableForcedAligner: enableForcedAligner
         )
-        isLoaded = true
+        loadedModelID = resolvedModelID
+        loadedForcedAligner = enableForcedAligner
     }
 
     public func unload() async {
         await backend.unload()
-        isLoaded = false
+        loadedModelID = nil
+        loadedForcedAligner = nil
     }
 
     public func transcribe(wavURL: URL, options: ASROptions) async throws -> TranscriptResult {
-        if !isLoaded {
-            try await load(modelID: options.model, enableForcedAligner: options.enableForcedAligner)
+        let trimmed = options.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedModelID = trimmed.isEmpty ? Self.defaultModelID : trimmed
+        if loadedModelID != requestedModelID || loadedForcedAligner != options.enableForcedAligner {
+            try await load(modelID: requestedModelID, enableForcedAligner: options.enableForcedAligner)
         }
         return try await backend.transcribe(wavURL: wavURL, options: options)
     }
 
     public func loadedModelNames() -> [String] {
-        isLoaded ? ["qwen3-asr-1.7b-8bit"] : []
+        guard let loadedModelID else { return [] }
+        if loadedForcedAligner == true {
+            return [loadedModelID, Self.forcedAlignerModelID]
+        }
+        return [loadedModelID]
     }
 }
 

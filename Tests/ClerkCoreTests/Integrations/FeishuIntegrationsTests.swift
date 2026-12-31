@@ -869,4 +869,164 @@ struct FeishuIntegrationsTests {
         #expect(err131006.errorDescription?.contains("wiki:wiki") == true)
         #expect(err131006.errorDescription?.contains("131006") == true)
     }
+
+    @Test func docArchiveDeletesDefaultEmptyCalloutChildOnlyAfterAppendingRealChildren() async throws {
+        struct DeleteRange: Sendable, Equatable {
+            let start: Int?
+            let end: Int?
+        }
+        let events = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let deletePayloads = OSAllocatedUnfairLock<[DeleteRange]>(initialState: [])
+        let calloutCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let session = MockURLProtocol.makeSession { request in
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? ""
+
+            if path == "/open-apis/auth/v3/tenant_access_token/internal" {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "tenant_access_token": "t-callout", "expire": 7200]
+                )
+            }
+            if path == "/open-apis/drive/v1/files", method == "GET" {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "data": ["files": [], "has_more": false]]
+                )
+            }
+            if path == "/open-apis/drive/v1/files/create_folder", method == "POST" {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "data": ["token": "fld_callout_month"]]
+                )
+            }
+            if path == "/open-apis/docx/v1/documents", method == "POST" {
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "data": ["document": ["document_id": "dox_callout"]]]
+                )
+            }
+            if path.contains("/children/batch_delete"), method == "DELETE" {
+                events.withLock { $0.append("DELETE \(path)") }
+                if let bodyData = MockURLProtocol.requestBodyData(from: request),
+                   let json = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+                    let range = DeleteRange(
+                        start: json["start_index"] as? Int,
+                        end: json["end_index"] as? Int
+                    )
+                    deletePayloads.withLock { $0.append(range) }
+                }
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "data": ["document_revision_id": 2]]
+                )
+            }
+            if path.contains("/open-apis/docx/v1/documents/dox_callout/blocks/"), method == "POST" {
+                let bodyData = MockURLProtocol.requestBodyData(from: request)!
+                let json = try JSONSerialization.jsonObject(with: bodyData) as! [String: Any]
+                let children = json["children"] as? [[String: Any]] ?? []
+                var created: [[String: Any]] = []
+                for (idx, block) in children.enumerated() {
+                    if let bt = block["block_type"] as? Int, bt == 19 {
+                        let num = calloutCounter.withLock { c -> Int in
+                            c += 1
+                            return c
+                        }
+                        let calloutID = "callout_\(num)"
+                        events.withLock { $0.append("CREATE_CALLOUT \(calloutID)") }
+                        created.append([
+                            "block_id": calloutID,
+                            "children": ["blk_default_empty"],
+                        ])
+                    } else {
+                        created.append(["block_id": "blk_\(idx)"])
+                    }
+                }
+                if path.contains("/blocks/callout_") {
+                    events.withLock { $0.append("APPEND_TO \(path)") }
+                }
+                return try MockURLProtocol.jsonResponse(
+                    url: request.url!,
+                    jsonObject: ["code": 0, "msg": "ok", "data": ["children": created]]
+                )
+            }
+            throw IntegrationError.invalidURL("Unhandled mock path: \(method) \(path)")
+        }
+
+        let authClient = FeishuAuthClient(appID: "cli_1", appSecret: "sec_1", session: session)
+        let docArchive = FeishuDocArchive(
+            authClient: authClient,
+            rootFolderToken: "fld_root",
+            session: session,
+            timeZone: TimeZone(secondsFromGMT: 0)!,
+            rateLimitRetryDelaySeconds: 0
+        )
+
+        let artifact = MeetingArtifact(
+            recordingID: "rec-callout-1",
+            title: "Callout 空行测试",
+            category: .meeting,
+            recordedAt: Date(timeIntervalSince1970: 1_765_880_000),
+            duration: 120,
+            summary: "1）第一条摘要。",
+            cleanedTranscript: [],
+            rawTranscript: []
+        )
+
+        _ = try await docArchive.archive(artifact: artifact)
+
+        let recordedEvents = events.withLock { $0 }
+        for calloutID in ["callout_1", "callout_2"] {
+            let appendIdx = recordedEvents.firstIndex { $0.contains("APPEND_TO") && $0.contains(calloutID) }
+            let deleteIdx = recordedEvents.firstIndex { $0.contains("DELETE") && $0.contains("\(calloutID)/children/batch_delete") }
+            #expect(appendIdx != nil)
+            #expect(deleteIdx != nil)
+            #expect(appendIdx! < deleteIdx!)
+        }
+
+        let payloads = deletePayloads.withLock { $0 }
+        #expect(payloads.count == 2)
+        for payload in payloads {
+            #expect(payload.start == 0)
+            #expect(payload.end == 1)
+        }
+    }
+
+    @Test("FeishuDocArchive requires AI summary and rejects local-only artifacts")
+    func docArchiveRejectsArtifactWithoutAISummary() async throws {
+        let session = MockURLProtocol.makeSession { request in
+            throw IntegrationError.invalidURL("Should not hit Feishu API when hasAISummary is false: \(request.url!)")
+        }
+        let authClient = FeishuAuthClient(appID: "cli_1", appSecret: "sec_1", session: session)
+        let docArchive = FeishuDocArchive(
+            authClient: authClient,
+            rootFolderToken: "fld_root",
+            session: session
+        )
+        #expect(docArchive.requiresAISummary == true)
+
+        let artifact = MeetingArtifact(
+            recordingID: "rec-no-ai",
+            title: "纯本地转写",
+            category: .personalNote,
+            recordedAt: Date(timeIntervalSince1970: 1_765_880_000),
+            duration: 30,
+            summary: "仅本地转写模式",
+            cleanedTranscript: [],
+            rawTranscript: [],
+            hasAISummary: false
+        )
+
+        do {
+            _ = try await docArchive.archive(artifact: artifact)
+            Issue.record("Expected FeishuDocArchive.archive to throw invalidConfiguration for hasAISummary == false")
+        } catch let error as IntegrationError {
+            if case .invalidConfiguration = error {
+                // expected
+            } else {
+                Issue.record("Unexpected IntegrationError: \(error)")
+            }
+        }
+    }
 }

@@ -17,6 +17,7 @@ public enum VoiceMemosSyncStatus: Equatable, Sendable {
     case paused
     case processing
     case permissionRequired
+    case directoryNotInitialized
     case error(String)
 }
 
@@ -25,6 +26,7 @@ public enum AppStatus: Equatable, Sendable {
     case paused
     case processing
     case permissionRequired
+    case voiceMemosDirectoryMissing
     case error(AppErrorScope, String)
 
     public var label: String {
@@ -37,6 +39,8 @@ public enum AppStatus: Equatable, Sendable {
             return "处理中"
         case .permissionRequired:
             return "需要完全磁盘访问权限"
+        case .voiceMemosDirectoryMissing:
+            return "语音备忘录 · 待初始化"
         case let .error(scope, message):
             switch scope {
             case .voiceMemos:
@@ -61,6 +65,8 @@ public enum AppStatus: Equatable, Sendable {
             return "waveform.circle.fill"
         case .permissionRequired:
             return "exclamationmark.triangle.fill"
+        case .voiceMemosDirectoryMissing:
+            return "waveform"
         case .error:
             return "exclamationmark.circle.fill"
         }
@@ -212,6 +218,10 @@ private final class DynamicPostProcessor: PostProcessor, Sendable {
             return try await PassthroughPostProcessor().process(transcript: transcript, context: context)
         }
 
+        let archiveDir = config.ai.allowArchiveReadAccess
+            ? PipelineCoordinator.resolvedArchiveRoot(config: config)
+            : nil
+
         if config.ai.executionMode == .localAgent {
             guard config.ai.localAgent.isConnectionVerified,
                   let executablePath = LocalAgentBinaryResolver.resolveExecutablePath(
@@ -220,11 +230,10 @@ private final class DynamicPostProcessor: PostProcessor, Sendable {
                   ) else {
                 return try await PassthroughPostProcessor().process(transcript: transcript, context: context)
             }
-            let archiveDir = config.ai.localAgent.allowArchiveReadAccess
-                ? PipelineCoordinator.resolvedArchiveRoot(config: config)
-                : nil
+            var localConfig = config.ai.localAgent
+            localConfig.allowArchiveReadAccess = config.ai.allowArchiveReadAccess
             let processor = LocalAgentPostProcessor(
-                config: config.ai.localAgent,
+                config: localConfig,
                 archiveDirectoryURL: archiveDir,
                 summaryPrompt: config.ai.effectiveSummaryPrompt,
                 domainGlossary: config.ai.domainGlossary,
@@ -281,7 +290,8 @@ private final class DynamicPostProcessor: PostProcessor, Sendable {
             client: client,
             chunkCharacterLimit: config.ai.chunkCharacterLimit,
             summaryPrompt: config.ai.effectiveSummaryPrompt,
-            domainGlossary: config.ai.domainGlossary
+            domainGlossary: config.ai.domainGlossary,
+            archiveDirectoryURL: archiveDir
         )
         return try await processor.process(transcript: transcript, context: context)
     }
@@ -292,6 +302,7 @@ private final class DynamicPostProcessor: PostProcessor, Sendable {
 public final class AppViewModel {
     private static let onboardingCompletedKey = "onboarding_completed"
     private static let baselineIgnoredCountKey = "baseline_ignored_count"
+    private static let baselineDeferredCutoffKey = "baseline_deferred_cutoff_at"
 
     public var config: ClerkConfig = ClerkConfig()
     public var aiAPIKey: String = ""
@@ -337,6 +348,10 @@ public final class AppViewModel {
     }
 
     public var hasFullDiskAccess: Bool = false
+    public var fullDiskAccessStatus: FullDiskAccessStatus = .denied
+    public var voiceMemosDirectoryStatus: VoiceMemosDirectoryStatus = .notFound
+    public var matchedPermissionProbePath: String?
+    public var baselineDeferredCutoffDate: Date?
     public var isWatching: Bool = false
     public var isPaused: Bool = false
     public var isRescanning: Bool = false
@@ -345,6 +360,10 @@ public final class AppViewModel {
     public var lastScanFeedback: String?
     public var baselineInitialized: Bool = false
     public var baselineCount: Int = 0
+
+    public var isWaitingForVoiceMemosDirectory: Bool {
+        hasFullDiskAccess && voiceMemosDirectoryStatus == .notFound
+    }
 
     public struct InlineToast: Equatable, Identifiable {
         public enum Action: Equatable {
@@ -483,7 +502,7 @@ public final class AppViewModel {
     }
 
     public var hasCompletedRequiredSetup: Bool {
-        hasFullDiskAccess && baselineInitialized && hasRequiredModelsReady
+        hasFullDiskAccess && (baselineInitialized || baselineDeferredCutoffDate != nil) && hasRequiredModelsReady
     }
 
     public var needsOnboarding: Bool {
@@ -833,6 +852,9 @@ public final class AppViewModel {
         if let voiceMemosError, !voiceMemosError.isEmpty {
             return .error(voiceMemosError)
         }
+        if isWaitingForVoiceMemosDirectory {
+            return .directoryNotInitialized
+        }
         return .idle
     }
 
@@ -848,6 +870,9 @@ public final class AppViewModel {
         }
         if let lastError, !lastError.isEmpty {
             return .error(lastErrorScope ?? .general, lastError)
+        }
+        if isWaitingForVoiceMemosDirectory {
+            return .voiceMemosDirectoryMissing
         }
         return .idle
     }
@@ -977,8 +1002,12 @@ public final class AppViewModel {
             return
         }
 
-        hasFullDiskAccess = permissionManager.hasFullDiskAccess()
+        applyPermissionCheck(permissionManager.checkStatus())
         baselineInitialized = (try? await stateStore?.hasInitializedBaseline()) ?? false
+        if let savedCutoff = try? await stateStore?.getAppState(key: Self.baselineDeferredCutoffKey),
+           let cutoffSeconds = Double(savedCutoff) {
+            baselineDeferredCutoffDate = Date(timeIntervalSince1970: cutoffSeconds)
+        }
         if let savedCount = try? await stateStore?.getAppState(key: Self.baselineIgnoredCountKey),
            let parsedCount = Int(savedCount) {
             baselineCount = parsedCount
@@ -990,7 +1019,7 @@ public final class AppViewModel {
 
         await refreshModelStatus()
 
-        if !hasCompletedOnboardingWizard && hasFullDiskAccess && baselineInitialized && hasRequiredModelsReady {
+        if !hasCompletedOnboardingWizard && hasCompletedRequiredSetup {
             hasCompletedOnboardingWizard = true
             try? await stateStore?.setAppState(key: Self.onboardingCompletedKey, value: "true")
         }
@@ -1003,7 +1032,7 @@ public final class AppViewModel {
             await self?.handleWakeRescan()
         }
 
-        if hasFullDiskAccess && !baselineInitialized {
+        if hasFullDiskAccess && !baselineInitialized && voiceMemosDirectoryStatus == .accessible {
             await initializeBaselineIfNeeded()
         }
 
@@ -1051,12 +1080,18 @@ public final class AppViewModel {
 
     // MARK: - Permissions, Baseline & Onboarding
 
+    private func applyPermissionCheck(_ result: PermissionCheckResult) {
+        fullDiskAccessStatus = result.fullDiskAccess
+        voiceMemosDirectoryStatus = result.voiceMemosDirectory
+        matchedPermissionProbePath = result.matchedProbePath
+        hasFullDiskAccess = (result.fullDiskAccess == .granted)
+    }
+
     public func refreshPermissions() async {
-        let granted = permissionManager.hasFullDiskAccess()
-        hasFullDiskAccess = granted
-        if granted {
+        applyPermissionCheck(permissionManager.checkStatus())
+        if hasFullDiskAccess {
             clearError(scope: .voiceMemos)
-            if !baselineInitialized {
+            if !baselineInitialized && voiceMemosDirectoryStatus == .accessible {
                 await initializeBaselineIfNeeded()
             }
             if !needsOnboarding && !isPaused && !isWatching {
@@ -1072,11 +1107,29 @@ public final class AppViewModel {
         permissionManager.openFullDiskAccessSettings()
     }
 
+    public func deferBaselineAndContinue() async {
+        guard hasFullDiskAccess && voiceMemosDirectoryStatus == .notFound else { return }
+        if baselineDeferredCutoffDate == nil {
+            let cutoff = Date()
+            baselineDeferredCutoffDate = cutoff
+            try? await stateStore?.setAppState(
+                key: Self.baselineDeferredCutoffKey,
+                value: String(Int64(cutoff.timeIntervalSince1970))
+            )
+        }
+    }
+
     public func initializeBaselineIfNeeded() async {
-        guard hasFullDiskAccess, let coordinator else { return }
+        guard hasFullDiskAccess, voiceMemosDirectoryStatus == .accessible, let coordinator else { return }
         let source = ensureVoiceMemosSource()
         do {
-            let insertedCount = try await coordinator.initializeBaseline(using: source)
+            let insertedCount: Int
+            if let cutoff = baselineDeferredCutoffDate {
+                let result = try await coordinator.initializeDeferredBaseline(using: source, cutoffDate: cutoff)
+                insertedCount = result.ignoredCount
+            } else {
+                insertedCount = try await coordinator.initializeBaseline(using: source)
+            }
             let totalIgnored = (try? await stateStore?.countRecordings(status: .ignoredExisting)) ?? insertedCount
             baselineCount = max(insertedCount, totalIgnored)
             baselineInitialized = true
@@ -1140,20 +1193,39 @@ public final class AppViewModel {
         }
     }
 
+    @discardableResult
+    private func ingestDiscoveredAudio(_ audio: DiscoveredAudio) async -> Bool {
+        if let title = audio.title {
+            _ = try? await stateStore?.updateTitleIfImproved(
+                sourcePath: audio.fileURL.path,
+                sourceID: audio.sourceID,
+                newTitle: title
+            )
+        }
+        guard !audio.isDeleted else { return false }
+        if let cutoff = baselineDeferredCutoffDate, audio.recordedAt < cutoff {
+            if let inserted = try? await stateStore?.recordBaselineIgnored([audio]), inserted > 0 {
+                let totalIgnored = (try? await stateStore?.countRecordings(status: .ignoredExisting)) ?? (baselineCount + inserted)
+                baselineCount = max(baselineCount + inserted, totalIgnored)
+                try? await stateStore?.setAppState(key: Self.baselineIgnoredCountKey, value: String(baselineCount))
+            }
+            return false
+        }
+        return (try? await coordinator?.enqueue(audio)) != nil
+    }
+
     private func handleAudioSourceEvent(_ event: AudioSourceEvent) async {
         guard !isPaused else { return }
         switch event {
         case let .discovered(audio), let .modified(audio):
-            if let title = audio.title {
-                _ = try? await stateStore?.updateTitleIfImproved(
-                    sourcePath: audio.fileURL.path,
-                    sourceID: audio.sourceID,
-                    newTitle: title
-                )
+            if hasFullDiskAccess && voiceMemosDirectoryStatus != .accessible {
+                voiceMemosDirectoryStatus = .accessible
             }
-            if !audio.isDeleted {
-                _ = try? await coordinator?.enqueue(audio)
+            if !baselineInitialized {
+                baselineInitialized = true
+                try? await stateStore?.markBaselineInitialized()
             }
+            _ = await ingestDiscoveredAudio(audio)
             await refreshRecordings()
         case .removed:
             await refreshRecordings()
@@ -1181,10 +1253,10 @@ public final class AppViewModel {
     }
 
     private func handleVoiceMemosAccessError(_ error: Error, actionDescription: String) async {
-        if PermissionManager.isPermissionDeniedError(error) || !permissionManager.hasFullDiskAccess() {
-            let granted = permissionManager.hasFullDiskAccess()
-            if !granted {
-                hasFullDiskAccess = false
+        let check = permissionManager.checkStatus()
+        if PermissionManager.isPermissionDeniedError(error) || check.fullDiskAccess != .granted {
+            applyPermissionCheck(check)
+            if !hasFullDiskAccess {
                 await stopWatching()
                 clearError(scope: .voiceMemos)
                 return
@@ -1247,7 +1319,9 @@ public final class AppViewModel {
         } while needsFollowUpRescan
 
         if isManual, let latestReport {
-            if totalNewlyEnqueued > 0 {
+            if !latestReport.directoryExists {
+                setTemporaryScanFeedback("尚未检测到本机「语音备忘录」目录，请先打开「语音备忘录」或开启 iCloud 同步")
+            } else if totalNewlyEnqueued > 0 {
                 setTemporaryScanFeedback("新发现 \(totalNewlyEnqueued) 条录音，已自动加入处理队列")
             } else if !pendingCloudRecordings.isEmpty {
                 setTemporaryScanFeedback("发现 \(pendingCloudRecordings.count) 条 iCloud 录音尚未下载到本机")
@@ -1262,20 +1336,15 @@ public final class AppViewModel {
 
     private func reconcileScanReport(_ report: VoiceMemosScanReport) async -> Int {
         applyScanReport(report)
+        if report.directoryExists && !baselineInitialized {
+            baselineInitialized = true
+            try? await stateStore?.markBaselineInitialized()
+        }
 
         var newlyEnqueued = 0
         for audio in report.discovered {
-            if let title = audio.title {
-                _ = try? await stateStore?.updateTitleIfImproved(
-                    sourcePath: audio.fileURL.path,
-                    sourceID: audio.sourceID,
-                    newTitle: title
-                )
-            }
-            if !audio.isDeleted {
-                if (try? await coordinator?.enqueue(audio)) != nil {
-                    newlyEnqueued += 1
-                }
+            if await ingestDiscoveredAudio(audio) {
+                newlyEnqueued += 1
             }
         }
 
@@ -1296,6 +1365,9 @@ public final class AppViewModel {
 
     private func applyScanReport(_ report: VoiceMemosScanReport) {
         lastScanReport = report
+        if hasFullDiskAccess {
+            voiceMemosDirectoryStatus = report.directoryExists ? .accessible : .notFound
+        }
         pendingCloudRecordings = filterPendingCloudRecordings(report.cloudPending)
 
         let runDir = ClerkPaths.defaultRunDirectory
@@ -1459,17 +1531,12 @@ public final class AppViewModel {
             let restored = try await stateStore.restoreHiddenRecordings(matchingPaths: existingPaths)
 
             applyScanReport(report)
+            if report.directoryExists && !baselineInitialized {
+                baselineInitialized = true
+                try? await stateStore.markBaselineInitialized()
+            }
             for audio in report.discovered {
-                if let title = audio.title {
-                    _ = try? await stateStore.updateTitleIfImproved(
-                        sourcePath: audio.fileURL.path,
-                        sourceID: audio.sourceID,
-                        newTitle: title
-                    )
-                }
-                if !audio.isDeleted {
-                    _ = try? await coordinator?.enqueue(audio)
-                }
+                _ = await ingestDiscoveredAudio(audio)
             }
 
             await refreshRecordings()
@@ -2270,7 +2337,11 @@ public final class AppViewModel {
             "Clerk Diagnostic Report",
             "Generated: \(ISO8601DateFormatter().string(from: Date()))",
             "FDA Granted: \(hasFullDiskAccess)",
+            "FDA Status: \(fullDiskAccessStatus.rawValue)",
+            "Voice Memos Directory Status: \(voiceMemosDirectoryStatus.rawValue)",
+            "Matched Permission Probe: \(matchedPermissionProbePath.map { redactDiagnosticLine($0) } ?? "<none>")",
             "Baseline Initialized: \(baselineInitialized)",
+            "Baseline Deferred Cutoff: \(baselineDeferredCutoffDate.map { ISO8601DateFormatter().string(from: $0) } ?? "<none>")",
             "Onboarding Completed: \(hasCompletedOnboardingWizard)",
             "Watching: \(isWatching), Paused: \(isPaused)",
             "Power Mode: \(config.powerMode.rawValue)",

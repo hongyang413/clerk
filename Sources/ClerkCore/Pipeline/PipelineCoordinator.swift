@@ -135,6 +135,28 @@ public actor PipelineCoordinator {
     }
 
     @discardableResult
+    public func initializeDeferredBaseline(
+        using source: any AudioSource,
+        cutoffDate: Date
+    ) async throws -> (ignoredCount: Int, enqueuedCount: Int) {
+        let existing = try await source.scanSnapshot()
+        let active = existing.filter { !$0.isDeleted }
+        let historical = active.filter { $0.recordedAt < cutoffDate }
+        let recent = active.filter { $0.recordedAt >= cutoffDate }
+
+        let ignoredCount = try await stateStore.recordBaselineIgnored(historical)
+        try await stateStore.markBaselineInitialized()
+
+        var enqueuedCount = 0
+        for audio in recent {
+            if (try await enqueue(audio)) != nil {
+                enqueuedCount += 1
+            }
+        }
+        return (ignoredCount, enqueuedCount)
+    }
+
+    @discardableResult
     public func enqueue(_ audio: DiscoveredAudio) async throws -> RecordingRecord? {
         guard !audio.isDeleted else { return nil }
         let config = try await configProvider()
@@ -410,8 +432,13 @@ public actor PipelineCoordinator {
                     onlyArchiveIDs = archiveIDs
                     onlyNotifierIDs = notifierIDs
 
-                    if targetProviders == [.localDirectory] && !artifact.hasAISummary {
-                        throw IntegrationError.invalidConfiguration("该录音暂无 AI 会议总结，请先完成 AI 总结后再导出到本地目录")
+                    if !artifact.hasAISummary {
+                        if targetProviders == [.localDirectory] {
+                            throw IntegrationError.invalidConfiguration("该录音暂无 AI 会议总结，请先完成 AI 总结后再导出到本地目录")
+                        }
+                        if targetProviders == [.feishu] {
+                            throw IntegrationError.invalidConfiguration("该录音暂无 AI 会议总结，请先完成 AI 总结后再推送到飞书")
+                        }
                     }
                 } else {
                     onlyArchiveIDs = nil
@@ -429,7 +456,7 @@ public actor PipelineCoordinator {
                     forceAll: true,
                     onlyChannelIDs: onlyArchiveIDs,
                     excludeChannelIDs: ["local_markdown"],
-                    skipLocalDirWhenNoAISummary: targetProviders != [.localDirectory]
+                    skipRequiresAISummaryTargetsWhenMissing: targetProviders == nil || targetProviders!.count > 1
                 )
                 archiveRecords.append(contentsOf: remoteArchives)
 
@@ -815,7 +842,7 @@ public actor PipelineCoordinator {
         forceAll: Bool = false,
         onlyChannelIDs: Set<String>? = nil,
         excludeChannelIDs: Set<String> = [],
-        skipLocalDirWhenNoAISummary: Bool = true
+        skipRequiresAISummaryTargetsWhenMissing: Bool = true
     ) async -> (records: [ArchiveRecord], firstError: Error?) {
         let existingDeliveries = (try? await stateStore.deliveries(forRecordingID: recordingID)) ?? []
         var archiveRecords: [ArchiveRecord] = []
@@ -828,8 +855,8 @@ public actor PipelineCoordinator {
             if excludeChannelIDs.contains(target.id) {
                 continue
             }
-            if skipLocalDirWhenNoAISummary,
-               target.id == LocalDirectoryArchive.channelID,
+            if skipRequiresAISummaryTargetsWhenMissing,
+               (target.requiresAISummary || target.id == LocalDirectoryArchive.channelID),
                !artifact.hasAISummary {
                 continue
             }
@@ -902,6 +929,11 @@ public actor PipelineCoordinator {
 
         for notifier in notifiers {
             if let onlyChannelIDs, !onlyChannelIDs.contains(notifier.id) {
+                continue
+            }
+            if notifier.id == "feishu_bot_card",
+               !artifact.hasAISummary,
+               !archives.contains(where: { $0.targetID == "feishu_doc" }) {
                 continue
             }
             if !forceAll,

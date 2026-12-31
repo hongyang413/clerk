@@ -29,7 +29,11 @@ struct OnboardingView: View {
     }
 
     private var canAdvanceFromPermission: Bool {
-        viewModel.hasFullDiskAccess && viewModel.baselineInitialized
+        viewModel.hasFullDiskAccess && (viewModel.baselineInitialized || viewModel.baselineDeferredCutoffDate != nil)
+    }
+
+    private var canDeferVoiceMemosDirectory: Bool {
+        viewModel.hasFullDiskAccess && !viewModel.baselineInitialized && viewModel.voiceMemosDirectoryStatus == .notFound
     }
 
     private var canAdvanceFromModels: Bool {
@@ -80,9 +84,9 @@ struct OnboardingView: View {
                 await viewModel.refreshPermissions()
             }
         }
-        .task(id: currentStep == .permission && !viewModel.hasFullDiskAccess) {
-            guard currentStep == .permission && !viewModel.hasFullDiskAccess else { return }
-            while !Task.isCancelled && !viewModel.hasFullDiskAccess {
+        .task(id: currentStep == .permission && (!viewModel.hasFullDiskAccess || viewModel.voiceMemosDirectoryStatus != .accessible)) {
+            guard currentStep == .permission && (!viewModel.hasFullDiskAccess || viewModel.voiceMemosDirectoryStatus != .accessible) else { return }
+            while !Task.isCancelled && (!viewModel.hasFullDiskAccess || viewModel.voiceMemosDirectoryStatus != .accessible) {
                 try? await Task.sleep(for: .milliseconds(1500))
                 guard !Task.isCancelled else { break }
                 await viewModel.refreshPermissions()
@@ -221,10 +225,17 @@ struct OnboardingView: View {
             }
 
             HStack(spacing: 12) {
-                Button("打开系统设置") {
-                    viewModel.openFullDiskAccessSettings()
+                if viewModel.hasFullDiskAccess {
+                    Button("打开系统设置") {
+                        viewModel.openFullDiskAccessSettings()
+                    }
+                    .buttonStyle(.clerkSecondary)
+                } else {
+                    Button("打开系统设置") {
+                        viewModel.openFullDiskAccessSettings()
+                    }
+                    .buttonStyle(.clerkPrimary)
                 }
-                .buttonStyle(.clerkPrimary)
 
                 Button("立即检查") {
                     Task { await viewModel.refreshPermissions() }
@@ -233,17 +244,12 @@ struct OnboardingView: View {
 
                 Spacer()
 
-                Label(
-                    viewModel.hasFullDiskAccess ? "已授权" : "等待授权（自动检测中…）",
-                    systemImage: viewModel.hasFullDiskAccess ? "checkmark.circle.fill" : "clock"
-                )
-                .font(.callout.weight(.medium))
-                .foregroundStyle(viewModel.hasFullDiskAccess ? .green : .orange)
+                permissionStatusBadge
             }
             .padding(14)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
 
-            if viewModel.hasFullDiskAccess {
+            if viewModel.hasFullDiskAccess && viewModel.voiceMemosDirectoryStatus == .accessible {
                 VStack(alignment: .leading, spacing: 6) {
                     if viewModel.baselineInitialized {
                         Label(
@@ -272,6 +278,72 @@ struct OnboardingView: View {
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            } else if viewModel.hasFullDiskAccess && viewModel.voiceMemosDirectoryStatus == .notFound {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("尚未检测到本机「语音备忘录」目录", systemImage: "folder.badge.questionmark")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.orange)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("完全磁盘访问权限已授予，但本机尚未初始化「语音备忘录」录音目录（常见于新设备未打开过该应用，或未开启 iCloud 同步）：")
+                        Text("1. 同步 iPhone / Apple Watch 录音：前往「系统设置 → Apple 账户 → iCloud → 语音备忘录」开启同步，并打开本机「语音备忘录」等待同步。")
+                        Text("2. 仅在 Mac 本地录音：打开本机「语音备忘录」新建一条录音即可自动创建目录。")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        Button("打开语音备忘录") {
+                            viewModel.openVoiceMemosApp()
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
+
+                        Button("立即检查") {
+                            Task { await viewModel.refreshPermissions() }
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
+
+                    Text("你也可以点击右下角「先继续，稍后同步」提前准备本地模型；目录就绪后会自动识别新录音，历史存量默认跳过。")
+                        .font(ClerkDesign.Typography.helperText)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            } else if viewModel.fullDiskAccessStatus == .indeterminate {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("暂无法确认完全磁盘访问权限状态", systemImage: "questionmark.circle")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.orange)
+
+                    Text("本机尚未生成可用于校验的受保护目录（包括「语音备忘录」目录）。请先确认已在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启 Clerk，再点击下方「打开语音备忘录」完成目录初始化后切回本窗口。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        Button("打开语音备忘录") {
+                            viewModel.openVoiceMemosApp()
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
+
+                        Button("立即检查") {
+                            Task { await viewModel.refreshPermissions() }
+                        }
+                        .buttonStyle(.clerkSecondary)
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("操作指引：")
@@ -280,6 +352,7 @@ struct OnboardingView: View {
                     Text("2. 找到并开启「Clerk」右侧开关；若列表中没有，请点击左下角「+」添加。")
                     Text("3. 若更新或重新安装了 Clerk 且开关已打开却仍提示未授权，请先选中「Clerk」点左下角「-」移除旧条目，再点「+」重新添加。")
                     Text("4. 授权完成后切回本窗口，系统会自动识别并继续（如仍未生效可完全退出后重启 Clerk）。")
+                    Text("5. 若是首次使用 Mac「语音备忘录」或尚未开启 iCloud 同步，建议同时打开一次「语音备忘录」以初始化本地目录。")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -287,6 +360,24 @@ struct OnboardingView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
             }
+        }
+    }
+
+    @ViewBuilder
+    private var permissionStatusBadge: some View {
+        switch viewModel.fullDiskAccessStatus {
+        case .granted:
+            Label("已授权", systemImage: "checkmark.circle.fill")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.green)
+        case .indeterminate:
+            Label("暂无法确认权限", systemImage: "questionmark.circle")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.orange)
+        case .denied:
+            Label("等待授权（自动检测中…）", systemImage: "clock")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.orange)
         }
     }
 
@@ -523,16 +614,36 @@ struct OnboardingView: View {
 
             switch currentStep {
             case .permission:
-                if !canAdvanceFromPermission {
-                    Text("请先授予完全磁盘访问权限")
+                if canDeferVoiceMemosDirectory {
+                    Text("未检测到语音备忘录目录，可先继续准备模型")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Button("先继续，稍后同步") {
+                        Task {
+                            await viewModel.deferBaselineAndContinue()
+                            currentStep = .models
+                        }
+                    }
+                    .buttonStyle(.clerkPrimary)
+                } else if canAdvanceFromPermission {
+                    Button("下一步") {
+                        currentStep = .models
+                    }
+                    .buttonStyle(.clerkPrimary)
+                } else {
+                    Text(
+                        viewModel.fullDiskAccessStatus == .indeterminate
+                            ? "暂无法确认权限状态，请先确认权限并打开语音备忘录"
+                            : "请先授予完全磁盘访问权限"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Button("下一步") {
+                        currentStep = .models
+                    }
+                    .buttonStyle(.clerkPrimary)
+                    .disabled(true)
                 }
-                Button("下一步") {
-                    currentStep = .models
-                }
-                .buttonStyle(.clerkPrimary)
-                .disabled(!canAdvanceFromPermission)
 
             case .models:
                 if !canAdvanceFromModels {

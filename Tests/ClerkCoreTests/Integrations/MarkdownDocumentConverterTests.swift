@@ -136,6 +136,113 @@ struct MarkdownDocumentConverterTests {
         #expect(payload.contains("\"block_type\":22"))
     }
 
+    @Test func summaryBuilderFollowsCanonicalLocalArchiveOrderAndKeepsIDsOnlyInRoleList() {
+        let artifact = MeetingArtifact(
+            recordingID: "rec-order-1",
+            title: "顺序一致性验证",
+            sourceTitle: "录音 4",
+            category: .meeting,
+            recordedAt: Date(timeIntervalSince1970: 1_765_880_000),
+            duration: 600,
+            summary: "1）核心结论一。2）核心结论二。",
+            actionItems: [ActionItem(description: "完成评审", owner: "老林", due: "周五")],
+            decisions: ["采用统一方案"],
+            keyTopics: ["统一模板"],
+            speakerProfiles: [
+                SpeakerProfile(id: "S0", inferredName: "产品经理", roleDescription: "负责会议主持"),
+                SpeakerProfile(id: "S1", inferredName: "老林", roleDescription: "项目负责人"),
+                SpeakerProfile(id: "S2", inferredName: "老林", roleDescription: "同一人"),
+            ],
+            summaryDiscussionMarkdown: "### 1. 议题一 `[00:00 - 10:00]`\n- 老林提出边界。",
+            cleanedTranscript: [SpeakerSegment(start: 0, end: 10, speaker: "老林（S1/S2）", text: "实录内容")],
+            rawTranscript: []
+        )
+
+        let doc = MeetingSummaryDocumentBuilder.build(artifact: artifact, timeZone: TimeZone(secondsFromGMT: 0)!)
+        let headings = doc.nodes.compactMap { node -> String? in
+            guard case let .heading(_, spans) = node else { return nil }
+            return spans.map(\.text).joined()
+        }
+
+        let idxBasic = headings.firstIndex(of: "一、基本信息")
+        let idxRoles = headings.firstIndex(of: "参会角色说明")
+        let idxCore = headings.firstIndex(of: "二、核心结论与待办摘要")
+        let idxSummary = headings.firstIndex(of: "核心摘要")
+        let idxTodo = headings.firstIndex(of: "待办事项")
+        let idxDecisions = headings.firstIndex(of: "关键决策")
+        let idxDiscussion = headings.firstIndex(of: "三、主题讨论精要")
+
+        #expect(idxBasic != nil && idxRoles != nil && idxCore != nil && idxSummary != nil && idxTodo != nil && idxDecisions != nil && idxDiscussion != nil)
+        #expect(idxBasic! < idxRoles!)
+        #expect(idxRoles! < idxCore!)
+        #expect(idxCore! < idxSummary!)
+        #expect(idxSummary! < idxTodo!)
+        #expect(idxTodo! < idxDecisions!)
+        #expect(idxDecisions! < idxDiscussion!)
+
+        let roleBulletTexts = doc.nodes.compactMap { node -> String? in
+            guard case let .bulletItem(spans, _) = node else { return nil }
+            return spans.map(\.text).joined()
+        }
+        #expect(roleBulletTexts.contains { $0.contains("老林") && $0.contains("S1/S2") })
+        #expect(roleBulletTexts.contains { $0.contains("产品经理") && $0.contains("S0") })
+    }
+
+    @Test func speakerSanitizerCleansParentheticalAndBareIDsWithoutCorruptingTechnicalTerms() {
+        let knownIDs: Set<String> = ["S0", "S1", "S2", "S3", "S5"]
+        let idToName: [String: String] = [
+            "S0": "产品经理",
+            "S1": "老林",
+            "S2": "老林",
+            "S3": "研发代表A",
+            "S5": "测试代表B",
+        ]
+
+        // Parenthetical IDs in owners & body text
+        #expect(
+            SummarySpeakerSanitizer.sanitizeOwner("产品经理/会议主持（S0）", idToName: idToName, knownCompactIDs: knownIDs)
+                == "产品经理/会议主持"
+        )
+        #expect(
+            SummarySpeakerSanitizer.sanitizeOwner("后端开发（S1）与前端开发（S3等）", idToName: idToName, knownCompactIDs: knownIDs)
+                == "后端开发与前端开发"
+        )
+        #expect(
+            SummarySpeakerSanitizer.sanitizeBodyText("王经理（原 S0/S1）确认 (S2) 推进。", idToName: idToName, knownCompactIDs: knownIDs)
+                == "王经理确认推进。"
+        )
+
+        // Bare IDs replaced & merged duplicates collapsed
+        #expect(
+            SummarySpeakerSanitizer.sanitizeBodyText("S3/S5认为缺少SOP；S1/S2同意按S0方案执行。", idToName: idToName, knownCompactIDs: knownIDs)
+                == "研发代表A/测试代表B认为缺少SOP；老林同意按产品经理方案执行。"
+        )
+
+        // Technical terms preserved
+        #expect(
+            SummarySpeakerSanitizer.sanitizeBodyText("迁移到 AWS S3 和 S3 存储桶，PS3 与 V6.5 不受影响。", idToName: idToName, knownCompactIDs: knownIDs)
+                == "迁移到 AWS S3 和 S3 存储桶，PS3 与 V6.5 不受影响。"
+        )
+
+        // Canonical name map strips （疑似） and parenthetical IDs
+        let profiles = [
+            SpeakerProfile(id: "S0", inferredName: "产品经理（疑似）", roleDescription: ""),
+            SpeakerProfile(id: "S1", inferredName: "老林（S1）", roleDescription: ""),
+        ]
+        let map = SummarySpeakerSanitizer.canonicalNameMap(from: profiles, knownCompactIDs: knownIDs)
+        #expect(map["S0"] == "产品经理")
+        #expect(map["S1"] == "老林")
+
+        // Meta-inference parentheticals removed, normal business parentheticals preserved
+        let dirtyRole = "核心项目负责人（S3在第68段直接称呼“老林”，对照参考词表确认）（负责合同相关模块）。把控迁移边界（每日凌晨2点刷新）。"
+        let cleanRole = SummarySpeakerSanitizer.sanitizeRoleDescription(dirtyRole)
+        #expect(!cleanRole.contains("第68段"))
+        #expect(!cleanRole.contains("参考词表"))
+        #expect(cleanRole.contains("核心项目负责人"))
+        #expect(cleanRole.contains("（负责合同相关模块）"))
+        #expect(cleanRole.contains("（每日凌晨2点刷新）"))
+    }
+
     @Test func splitElementsPreservesStyleAcrossChunks() {
         let styled = FeishuDocxBlock.TextElement(
             textRun: .init(

@@ -464,4 +464,39 @@ struct ClerkConfigStoreTests {
         let disabledRoundTrip = try JSONDecoder().decode(AIConfig.self, from: disabledData)
         #expect(disabledRoundTrip.localAgent.allowArchiveReadAccess == false)
     }
+
+    @Test("AIConfig.allowArchiveReadAccess falls back to legacy localAgent flag and ClerkConfig normalizes fluidaudio")
+    func sharedArchiveFlagAndLegacyDiarizationNormalization() throws {
+        let legacyConfigJSON = """
+        {
+          "diarizationProvider": "fluidaudio",
+          "ai": {
+            "executionMode": "remote_api",
+            "localAgent": {
+              "provider": "antigravity",
+              "allowArchiveReadAccess": false
+            }
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(ClerkConfig.self, from: Data(legacyConfigJSON.utf8))
+        #expect(decoded.ai.allowArchiveReadAccess == false)
+        #expect(decoded.ai.localAgent.allowArchiveReadAccess == false)
+        #expect(decoded.diarizationProvider == "speech-swift-argmax")
+
+        let modernJSON = """
+        {
+          "diarizationProvider": "  ",
+          "ai": {
+            "allowArchiveReadAccess": true,
+            "localAgent": {
+              "allowArchiveReadAccess": false
+            }
+          }
+        }
+        """
+        let modern = try JSONDecoder().decode(ClerkConfig.self, from: Data(modernJSON.utf8))
+        #expect(modern.ai.allowArchiveReadAccess == true)
+        #expect(modern.diarizationProvider == "speech-swift-argmax")
+    }
 }

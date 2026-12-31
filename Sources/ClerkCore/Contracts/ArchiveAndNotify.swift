@@ -22,8 +22,14 @@ public struct ArchiveRecord: Codable, Sendable, Equatable {
 public protocol ArchiveTarget: Sendable {
     var id: String { get }
     var displayName: String { get }
+    /// Whether this target requires an AI-generated summary (`artifact.hasAISummary == true`).
+    var requiresAISummary: Bool { get }
     func validateConfig() async throws
     func archive(artifact: MeetingArtifact) async throws -> ArchiveRecord
+}
+
+public extension ArchiveTarget {
+    var requiresAISummary: Bool { false }
 }
 
 public protocol Notifier: Sendable {

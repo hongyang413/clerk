@@ -15,6 +15,7 @@ struct StatusBarPopoverView: View {
         case .paused: return .secondary
         case .processing: return .accentColor
         case .permissionRequired: return .orange
+        case .voiceMemosDirectoryMissing: return .orange
         case .error: return .red
         }
     }
@@ -88,6 +89,22 @@ struct StatusBarPopoverView: View {
                 HStack(spacing: 8) {
                     Button("打开系统设置") {
                         viewModel.openFullDiskAccessSettings()
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.mini)
+
+                    Button("重新检查") {
+                        Task { await viewModel.refreshPermissions() }
+                    }
+                    .buttonStyle(.clerkSecondary)
+                    .controlSize(.mini)
+
+                    Spacer()
+                }
+            } else if viewModel.isWaitingForVoiceMemosDirectory {
+                HStack(spacing: 8) {
+                    Button("打开语音备忘录") {
+                        viewModel.openVoiceMemosApp()
                     }
                     .buttonStyle(.clerkSecondary)
                     .controlSize(.mini)

@@ -707,11 +707,22 @@ public enum MarkdownDocumentParser {
 
 // MARK: - Meeting Summary Document Builder
 
+/// Canonical section order defined by `LocalMarkdownArchive.renderMarkdown`.
+/// All push-channel builders (Feishu, future integrations) must preserve this order
+/// and only adapt presentation blocks (Callout, Checkbox, Code chips, Divider).
+public enum SummaryTemplateSection: CaseIterable, Sendable, Equatable {
+    case basicInfo
+    case coreConclusions
+    case discussionSummary
+}
+
 public enum MeetingSummaryDocumentBuilder {
     public static func build(artifact: MeetingArtifact, timeZone: TimeZone = .current) -> PushDocument {
         var nodes: [PushDocumentNode] = []
 
-        // 1. Top Metadata Callout (NO correctionNotes in summary)
+        // 1. Basic Info (matches LocalMarkdownArchive: 一、基本信息, including 参会角色说明)
+        nodes.append(.heading(level: 2, spans: [PushInlineSpan(text: "一、基本信息")]))
+
         let recordedAtText = formatDate(artifact.recordedAt, format: "yyyy-MM-dd HH:mm", timeZone: timeZone)
         let durationText = LocalMarkdownArchive.formatDuration(artifact.duration)
         let categoryText = categoryDisplayName(artifact.category)
@@ -749,8 +760,35 @@ public enum MeetingSummaryDocumentBuilder {
         }
         nodes.append(.callout(tone: .info, emoji: "memo", children: calloutChildren))
 
+        // Speaker Profiles inside Section 1 (grouped & deduplicated, preserving raw ID code chips)
+        let groupedProfiles = LocalMarkdownArchive.groupedSpeakerProfiles(artifact.speakerProfiles)
+        if !groupedProfiles.isEmpty {
+            nodes.append(.heading(level: 3, spans: [PushInlineSpan(text: "参会角色说明")]))
+            for profile in groupedProfiles {
+                var spans: [PushInlineSpan] = []
+                let joinedIDs = profile.ids.joined(separator: "/")
+                if !profile.name.isEmpty {
+                    spans.append(PushInlineSpan(text: profile.name, bold: true))
+                    if !joinedIDs.isEmpty && profile.name != joinedIDs {
+                        spans.append(PushInlineSpan(text: " "))
+                        spans.append(PushInlineSpan(text: joinedIDs, inlineCode: true, emphasis: .muted))
+                    }
+                } else if !joinedIDs.isEmpty {
+                    spans.append(PushInlineSpan(text: joinedIDs, bold: true, inlineCode: true))
+                }
+                if !profile.role.isEmpty {
+                    spans.append(PushInlineSpan(text: "："))
+                    spans.append(contentsOf: MarkdownDocumentParser.parseInline(profile.role))
+                }
+                if !spans.isEmpty {
+                    nodes.append(.bulletItem(spans: spans, children: []))
+                }
+            }
+        }
+
         // 2. Core Conclusions & Action Items
-        nodes.append(.heading(level: 2, spans: [PushInlineSpan(text: "核心结论与待办摘要")]))
+        nodes.append(.divider)
+        nodes.append(.heading(level: 2, spans: [PushInlineSpan(text: "二、核心结论与待办摘要")]))
 
         // Summary
         nodes.append(.heading(level: 3, spans: [PushInlineSpan(text: "核心摘要")]))
@@ -802,37 +840,11 @@ public enum MeetingSummaryDocumentBuilder {
             }
         }
 
-        // 3. Speaker Profiles (grouped & deduplicated, clean code chips for raw IDs)
-        let groupedProfiles = LocalMarkdownArchive.groupedSpeakerProfiles(artifact.speakerProfiles)
-        if !groupedProfiles.isEmpty {
-            nodes.append(.heading(level: 2, spans: [PushInlineSpan(text: "参会角色说明")]))
-            for profile in groupedProfiles {
-                var spans: [PushInlineSpan] = []
-                let joinedIDs = profile.ids.joined(separator: "/")
-                if !profile.name.isEmpty {
-                    spans.append(PushInlineSpan(text: profile.name, bold: true))
-                    if !joinedIDs.isEmpty && profile.name != joinedIDs {
-                        spans.append(PushInlineSpan(text: " "))
-                        spans.append(PushInlineSpan(text: joinedIDs, inlineCode: true, emphasis: .muted))
-                    }
-                } else if !joinedIDs.isEmpty {
-                    spans.append(PushInlineSpan(text: joinedIDs, bold: true, inlineCode: true))
-                }
-                if !profile.role.isEmpty {
-                    spans.append(PushInlineSpan(text: "："))
-                    spans.append(contentsOf: MarkdownDocumentParser.parseInline(profile.role))
-                }
-                if !spans.isEmpty {
-                    nodes.append(.bulletItem(spans: spans, children: []))
-                }
-            }
-        }
-
-        // 4. Theme Discussion Summary (ONLY summary, NEVER raw/full dialogue transcript)
+        // 3. Theme Discussion Summary (ONLY summary, NEVER raw/full dialogue transcript)
         if let discussion = artifact.summaryDiscussionMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines),
            !discussion.isEmpty {
             nodes.append(.divider)
-            nodes.append(.heading(level: 2, spans: [PushInlineSpan(text: "主题讨论精要")]))
+            nodes.append(.heading(level: 2, spans: [PushInlineSpan(text: "三、主题讨论精要")]))
             let containsH2 = discussion
                 .components(separatedBy: .newlines)
                 .contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("## ") }
@@ -840,7 +852,7 @@ public enum MeetingSummaryDocumentBuilder {
             nodes.append(contentsOf: MarkdownDocumentParser.parseMarkdownBlocks(discussion, headingLevelOffset: offset))
         } else if !artifact.organizedSections.isEmpty {
             nodes.append(.divider)
-            nodes.append(.heading(level: 2, spans: [PushInlineSpan(text: "主题讨论精要")]))
+            nodes.append(.heading(level: 2, spans: [PushInlineSpan(text: "三、主题讨论精要")]))
             for (index, section) in artifact.organizedSections.enumerated() {
                 var headingSpans: [PushInlineSpan] = [
                     PushInlineSpan(text: "\(index + 1). \(section.title)"),

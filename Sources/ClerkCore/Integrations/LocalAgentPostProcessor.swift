@@ -784,6 +784,7 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
     private let archiveDirectoryURL: URL?
     private let summaryPrompt: String
     private let domainGlossary: [String]
+    private let glossaryPhoneticIndex: GlossaryPhoneticIndex
     private let commandRunner: any LocalAgentCommandRunning
     private let resolvedExecutableOverride: String?
 
@@ -806,6 +807,7 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         self.domainGlossary = domainGlossary
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
+        self.glossaryPhoneticIndex = GlossaryPhoneticIndex(glossary: self.domainGlossary)
         self.commandRunner = commandRunner
         self.resolvedExecutableOverride = resolvedExecutableOverride
     }
@@ -1010,77 +1012,20 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         from archiveDirectoryURL: URL,
         to destinationURL: URL,
         maxFiles: Int = 12,
-        maxTotalChars: Int = 9_000
+        maxTotalChars: Int = 9_000,
+        excludingSourceTitle: String? = nil,
+        excludingRecordedAt: Date? = nil
     ) -> Bool {
-        let fileManager = FileManager.default
-        guard maxFiles > 0, maxTotalChars > 0,
-              fileManager.fileExists(atPath: archiveDirectoryURL.path) else {
+        guard let snapshot = PostProcessingKnowledgeContext.buildArchiveSnapshotMarkdown(
+            from: archiveDirectoryURL,
+            maxFiles: maxFiles,
+            maxTotalChars: maxTotalChars,
+            perFileLimit: 700,
+            excludingSourceTitle: excludingSourceTitle,
+            excludingRecordedAt: excludingRecordedAt
+        ) else {
             return false
         }
-
-        var mdFiles: [(url: URL, modified: Date)] = []
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey, .isHiddenKey]
-
-        func collect(in dir: URL, depth: Int) {
-            guard depth <= 2,
-                  let entries = try? fileManager.contentsOfDirectory(
-                      at: dir,
-                      includingPropertiesForKeys: Array(keys),
-                      options: [.skipsHiddenFiles]
-                  ) else {
-                return
-            }
-            for entry in entries {
-                guard let values = try? entry.resourceValues(forKeys: keys) else { continue }
-                if values.isDirectory == true {
-                    if entry.lastPathComponent == "_debug" {
-                        continue
-                    }
-                    collect(in: entry, depth: depth + 1)
-                } else if values.isRegularFile == true,
-                          entry.pathExtension.lowercased() == "md" {
-                    let filename = entry.lastPathComponent
-                    if filename.contains("_对话实录") {
-                        continue
-                    }
-                    mdFiles.append((url: entry, modified: values.contentModificationDate ?? .distantPast))
-                }
-            }
-        }
-
-        collect(in: archiveDirectoryURL, depth: 0)
-        guard !mdFiles.isEmpty else { return false }
-
-        mdFiles.sort { $0.modified > $1.modified }
-
-        var sections: [String] = []
-        var totalChars = 0
-        let perFileLimit = 700
-
-        for item in mdFiles.prefix(maxFiles) {
-            guard totalChars < maxTotalChars else { break }
-            guard let content = try? String(contentsOf: item.url, encoding: .utf8) else { continue }
-            var trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-
-            if let discussionRange = trimmed.range(of: "## 三、主题讨论精要") {
-                trimmed = String(trimmed[..<discussionRange.lowerBound])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-            }
-
-            let title = item.url.deletingPathExtension().lastPathComponent
-            let remaining = maxTotalChars - totalChars
-            let excerptLimit = min(perFileLimit, max(0, remaining - 32))
-            guard excerptLimit > 0 else { break }
-            let excerpt = String(trimmed.prefix(excerptLimit))
-            let section = "## \(title)\n\(excerpt)"
-            sections.append(section)
-            totalChars += section.count
-        }
-
-        guard !sections.isEmpty else { return false }
-        let snapshot = "# 历史纪要只读摘要副本\n\n" + sections.joined(separator: "\n\n---\n\n") + "\n"
         do {
             try snapshot.write(to: destinationURL, atomically: true, encoding: .utf8)
             return true
@@ -1246,7 +1191,9 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
             let snapshotURL = workdir.appendingPathComponent("archive_context.md")
             hasArchiveSnapshot = Self.writeReadOnlyArchiveSnapshot(
                 from: archiveDirectoryURL,
-                to: snapshotURL
+                to: snapshotURL,
+                excludingSourceTitle: context.sourceTitle,
+                excludingRecordedAt: context.recordedAt
             )
         }
 
@@ -1350,16 +1297,15 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         rawTranscript: [SpeakerSegment],
         context: RecordingContext
     ) -> MeetingArtifact {
-        let protectedTerms = Set(domainGlossary)
-
-        // 1. Apply globalReplacements (longest `from` first, respecting protected terms)
+        // 1. Apply globalReplacements (longest `from` first, respecting protected terms & phonetic plausibility)
         var workingSegments = compressed.segments
         var dedupGlobal: [String: String] = [:]
         for item in payload.globalReplacements {
             let from = item.from.trimmingCharacters(in: .whitespacesAndNewlines)
             let to = item.to.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard from.count >= 2, !to.isEmpty, from != to else { continue }
-            guard !protectedTerms.contains(from) else { continue }
+            guard GlobalReplacementGuardrail.validate(from: from, to: to, index: glossaryPhoneticIndex) == nil else {
+                continue
+            }
             if dedupGlobal[from] == nil {
                 dedupGlobal[from] = to
             }
@@ -1382,58 +1328,23 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
             }
         }
 
-        // 2. Build unified speaker profiles and display names
-        var groupCanonicalName: [String: String] = [:]
-        var groupMemberIDs: [String: [String]] = [:]
-        var mappingBySpeaker: [String: LocalAgentSpeakerMapping] = [:]
-
-        for mapping in payload.speakerMappings {
-            let sid = mapping.speakerId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !sid.isEmpty else { continue }
-            let group = mapping.canonicalGroup.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedGroup = group.isEmpty ? sid : group
-            if groupCanonicalName[resolvedGroup] == nil {
-                let inferred = mapping.inferredName.trimmingCharacters(in: .whitespacesAndNewlines)
-                groupCanonicalName[resolvedGroup] = inferred.isEmpty ? resolvedGroup : inferred
-            }
-            groupMemberIDs[resolvedGroup, default: []].append(sid)
-            mappingBySpeaker[sid] = LocalAgentSpeakerMapping(
-                speakerId: sid,
-                canonicalGroup: resolvedGroup,
-                inferredName: groupCanonicalName[resolvedGroup] ?? sid,
-                roleDescription: mapping.roleDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 2. Build unified speaker profiles and display names via shared finalizer
+        let drafts = payload.speakerMappings.map { mapping in
+            SpeakerMappingDraft(
+                speakerId: mapping.speakerId,
+                canonicalGroup: mapping.canonicalGroup,
+                evidence: mapping.evidence,
+                inferredName: mapping.inferredName,
+                roleDescription: mapping.roleDescription
             )
         }
-
-        var speakerProfiles: [SpeakerProfile] = []
-        var speakerToGroup: [String: String] = [:]
-        for sid in knownCompactIDs {
-            if let mapped = mappingBySpeaker[sid] {
-                speakerToGroup[sid] = mapped.canonicalGroup
-                speakerProfiles.append(SpeakerProfile(
-                    id: sid,
-                    inferredName: groupCanonicalName[mapped.canonicalGroup] ?? mapped.inferredName,
-                    roleDescription: mapped.roleDescription
-                ))
-            } else {
-                speakerToGroup[sid] = sid
-                groupCanonicalName[sid] = sid
-                groupMemberIDs[sid, default: []].append(sid)
-                speakerProfiles.append(SpeakerProfile(id: sid, inferredName: sid, roleDescription: ""))
-            }
-        }
-
-        var groupDisplayName: [String: String] = [:]
-        for (group, members) in groupMemberIDs {
-            var seen = Set<String>()
-            let uniqueMembers = members.filter { seen.insert($0).inserted }.sorted(by: TranscriptCompressor.compactSpeakerSort)
-            let name = groupCanonicalName[group] ?? group
-            if name == uniqueMembers.joined(separator: "/") {
-                groupDisplayName[group] = name
-            } else {
-                groupDisplayName[group] = "\(name)（\(uniqueMembers.joined(separator: "/"))）"
-            }
-        }
+        let resolvedSpeakers = MeetingArtifactFinalizer.resolveSpeakers(
+            drafts: drafts,
+            knownCompactIDs: knownCompactIDs
+        )
+        let speakerProfiles = resolvedSpeakers.speakerProfiles
+        let speakerToGroup = resolvedSpeakers.speakerToGroup
+        let groupDisplayName = resolvedSpeakers.groupDisplayName
 
         // 3. Deterministically coalesce adjacent segments with same canonical group
         var cleanedTranscript: [SpeakerSegment] = []
@@ -1462,19 +1373,21 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
             }
         }
 
+        let knownCompactIDSet = Set(knownCompactIDs)
+        let idToName = resolvedSpeakers.canonicalNameMap
+
         let resolvedTitle = payload.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCategory = RecordingCategory(rawValue: payload.category.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .meeting
-        let actionItems = payload.actionItems.compactMap { item -> ActionItem? in
-            let desc = item.description.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !desc.isEmpty else { return nil }
-            let owner = item.owner.trimmingCharacters(in: .whitespacesAndNewlines)
-            let due = item.due.trimmingCharacters(in: .whitespacesAndNewlines)
-            return ActionItem(
-                description: desc,
-                owner: owner.isEmpty ? nil : owner,
-                due: due.isEmpty ? nil : due
-            )
-        }
+        let sanitized = MeetingArtifactFinalizer.sanitizeSummaryContent(
+            summary: payload.summary,
+            actionItems: payload.actionItems.map {
+                ActionItem(description: $0.description, owner: $0.owner, due: $0.due)
+            },
+            decisions: payload.decisions,
+            discussionMarkdown: payload.discussionMarkdown,
+            idToName: idToName,
+            knownCompactIDs: knownCompactIDSet
+        )
 
         var notesParts: [String] = []
         let trimmedMergeNotes = payload.mergeNotes.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1485,8 +1398,6 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
             notesParts.append("本地 Agent 纠错替换 \(globalHits) 处（\(sortedRules.count) 条全局规则）。")
         }
 
-        let discussion = payload.discussionMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-
         return MeetingArtifact(
             recordingID: context.recordingID,
             title: resolvedTitle.isEmpty ? Self.fallbackTitle(context: context) : resolvedTitle,
@@ -1494,13 +1405,13 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
             category: resolvedCategory,
             recordedAt: context.recordedAt,
             duration: context.duration,
-            summary: payload.summary.trimmingCharacters(in: .whitespacesAndNewlines),
-            actionItems: actionItems,
-            decisions: payload.decisions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+            summary: sanitized.summary,
+            actionItems: sanitized.actionItems,
+            decisions: sanitized.decisions,
             keyTopics: payload.keyTopics.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
             speakerProfiles: speakerProfiles,
             organizedSections: [],
-            summaryDiscussionMarkdown: discussion.isEmpty ? nil : discussion,
+            summaryDiscussionMarkdown: sanitized.discussionMarkdown,
             correctionNotes: notesParts.isEmpty ? nil : notesParts.joined(separator: "\n"),
             cleanedTranscript: cleanedTranscript,
             rawTranscript: rawTranscript,
@@ -1527,16 +1438,14 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         knownCompactIDs: [String],
         hasArchiveSnapshot: Bool = false
     ) -> String {
-        let glossaryBlock: String
-        if domainGlossary.isEmpty {
-            glossaryBlock = ""
-        } else {
-            glossaryBlock = """
-
-            用户常用专有名词参考词表（遇到发音相近的明显误识别时优先校正为此词表，且严禁把这些标准词作为 `from` 替换）：
-            \(domainGlossary.joined(separator: "、"))
-            """
-        }
+        let glossaryBlock = SpeakerRoleInferenceSpec.formatGlossaryPromptBlock(
+            domainGlossary,
+            purpose: .correction
+        )
+        let mappingRules = SpeakerRoleInferenceSpec.speakerMappingPromptRules(
+            knownCompactIDs: knownCompactIDs,
+            usesArchiveFile: hasArchiveSnapshot
+        )
 
         let archiveBlock: String
         if hasArchiveSnapshot {
@@ -1551,7 +1460,8 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
         2. **按需轻查**：若遇到陌生人名、项目代号或声纹存疑，可查阅当前目录下的只读 `archive_context.md`（若存在）或局部回查原文；**禁止扫描其他目录，禁止编写或反复运行 Shell/Python 脚本遍历目录或逐词统计频次**。
         3. **一次性结构化输出**：完成通读与必要核验后，直接按 JSON Schema 输出：
            - `globalReplacements`：ASR 高频专有名词/同音误识别全局替换规则（**严禁重抄全文**）。
-           - `speakerMappings`：必须覆盖全部短编号（\(knownCompactIDs.joined(separator: "、"))）。若多个编号实为同一人，赋予相同的 `canonicalGroup`（如 `G1`）与相同的 `inferredName`；无法 100% 确定时加“（疑似）”。
+           - \(mappingRules)
+           - `mergeNotes`：所有声纹归并依据、称呼推断佐证与不确定性说明统一写入 `mergeNotes`（仅进入「对话实录」与调试日志，不进入会议总结）。
            - 结构化会议纪要：`title`、`category`、`summary`、`keyTopics`、`decisions`、`actionItems`、`discussionMarkdown`。
 
         录音信息：
@@ -1567,6 +1477,7 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
 
         约束规则：
         - 严格按 JSON Schema 输出所有必需字段；在当前 JSON Schema 下，`actionItems` 的 `owner` / `due` 必须为字符串，未提及统一填空字符串 `""`（覆盖上方要求中的 `null` 说明）。
+        - `summary`、`decisions`、`actionItems`（含 `owner`）、`discussionMarkdown` 统一使用 `speakerMappings` 中的 `inferredName`（或原文明确提及的他人姓名），严禁出现 `S0`/`S1`… 或括号编号 `（S0）`；同一人在各模块称呼保持一致。
         - 严禁虚构原文不存在的事实、数字、承诺或姓名；时间戳必须对应原文。\(archiveBlock)
         """
     }
@@ -1595,10 +1506,11 @@ public final class LocalAgentPostProcessor: PostProcessor, Sendable {
             "properties": {
               "speakerId": { "type": "string" },
               "canonicalGroup": { "type": "string" },
+              "evidence": { "type": "string" },
               "inferredName": { "type": "string" },
               "roleDescription": { "type": "string" }
             },
-            "required": ["speakerId", "canonicalGroup", "inferredName", "roleDescription"],
+            "required": ["speakerId", "canonicalGroup", "evidence", "inferredName", "roleDescription"],
             "additionalProperties": false
           }
         },
@@ -1782,6 +1694,7 @@ private struct LocalAgentGlobalReplacement: Decodable {
 private struct LocalAgentSpeakerMapping: Decodable {
     let speakerId: String
     let canonicalGroup: String
+    let evidence: String?
     let inferredName: String
     let roleDescription: String
 }

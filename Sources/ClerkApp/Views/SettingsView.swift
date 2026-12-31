@@ -134,7 +134,7 @@ struct GeneralSettingsView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 52, height: 52)
                     VStack(alignment: .leading, spacing: 3) {
-                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.7"
+                        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.8"
                         Text("Clerk")
                             .font(.headline)
                         Text("v\(appVersion) · Pure Swift · Native macOS 14+")
@@ -830,18 +830,6 @@ struct RemoteAISettingsView: View {
             }
         }
 
-        Toggle(isOn: $viewModel.config.ai.localAgent.allowArchiveReadAccess) {
-            ClerkLabelWithTip(
-                title: "允许参考历史纪要（只读）",
-                summary: "允许本地 Agent 在纪要时只读参考本地归档目录中的历史会议纪要摘要索引，更容易识别熟人称呼与项目背景。",
-                detail: "Clerk 仅在临时工作目录生成有容量上限的只读摘要索引 archive_context.md（自动排除对话实录与调试目录），不会授予真实归档目录写入或遍历权限。",
-                badge: "只读"
-            )
-        }
-        .onChange(of: viewModel.config.ai.localAgent.allowArchiveReadAccess) { _, _ in
-            viewModel.autoSaveNow()
-        }
-
         if provider.supportsMCPToggle {
             Toggle(isOn: $viewModel.config.ai.localAgent.allowMCPTools) {
                 ClerkLabelWithTip(
@@ -907,8 +895,8 @@ struct RemoteAISettingsView: View {
 
                 ClerkInfoTip(
                     title: "常用专有名词词表",
-                    summary: "填写团队人名、产品名、项目名或行业术语，支持逗号、顿号或换行分隔。",
-                    detail: "AI 纠错阶段会优先参考这些词条还原同音误识别，并保护它们不被误替换。"
+                    summary: "填写团队人名、别名职务、产品名、项目名或行业术语，支持逗号、顿号或换行分隔。",
+                    detail: "云端模型 API 与本地 Agent 会在 ASR 纠错与参会人角色推断中统一参考此词表，并保护标准词不被误替换。"
                 )
 
                 Spacer()
@@ -940,8 +928,28 @@ struct RemoteAISettingsView: View {
                         viewModel.config.ai.domainGlossary = parsed
                     }
                 }
+
+            Toggle(isOn: archiveReadAccessBinding) {
+                ClerkLabelWithTip(
+                    title: "允许参考历史纪要（只读）",
+                    summary: "允许 AI 在角色推断与纪要时只读参考近期历史会议纪要摘要索引，更容易识别熟人称呼与项目背景（云端 API 与本地 Agent 通用）。",
+                    detail: "仅提取有容量上限的历史摘要索引（自动排除对话实录与调试目录），不会授予归档目录写入或遍历权限。",
+                    badge: "只读"
+                )
+            }
         }
         .disabled(!viewModel.isAISummaryEnabled)
+    }
+
+    private var archiveReadAccessBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.config.ai.allowArchiveReadAccess },
+            set: { newValue in
+                viewModel.config.ai.allowArchiveReadAccess = newValue
+                viewModel.config.ai.localAgent.allowArchiveReadAccess = newValue
+                viewModel.autoSaveNow()
+            }
+        )
     }
 
     private var summaryPromptSection: some View {

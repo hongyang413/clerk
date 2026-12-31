@@ -77,6 +77,12 @@ public enum AnySendable: Codable, Sendable, Equatable {
     }
 }
 
+public enum LLMThinkingMode: String, Codable, Sendable, Equatable {
+    case `default`
+    case disabled
+    case low
+}
+
 public struct LLMTokenUsage: Codable, Sendable, Equatable {
     public let promptTokens: Int
     public let completionTokens: Int
@@ -108,6 +114,7 @@ public struct LLMDebugExchange: Codable, Sendable, Equatable {
     public let errorMessage: String?
     public let durationMs: Int
     public let usage: LLMTokenUsage?
+    public let finishReason: String?
 
     public init(
         stage: String,
@@ -120,7 +127,8 @@ public struct LLMDebugExchange: Codable, Sendable, Equatable {
         responseContent: String?,
         errorMessage: String?,
         durationMs: Int,
-        usage: LLMTokenUsage? = nil
+        usage: LLMTokenUsage? = nil,
+        finishReason: String? = nil
     ) {
         self.stage = stage
         self.timestamp = timestamp
@@ -133,6 +141,7 @@ public struct LLMDebugExchange: Codable, Sendable, Equatable {
         self.errorMessage = errorMessage
         self.durationMs = durationMs
         self.usage = usage
+        self.finishReason = finishReason
     }
 }
 
@@ -210,14 +219,16 @@ public final class OpenAICompatibleClient: Sendable {
         schema: JSONSchemaDefinition,
         temperature: Double = 0.1,
         maxTokens: Int? = nil,
-        stage: String = "chat"
+        stage: String = "chat",
+        thinkingMode: LLMThinkingMode = .default
     ) async throws -> Response {
         let content = try await completeChat(
             messages: messages,
             responseFormat: .jsonSchema(schema),
             temperature: temperature,
             maxTokens: maxTokens,
-            stage: stage
+            stage: stage,
+            thinkingMode: thinkingMode
         )
         let jsonText = Self.extractJSONPayload(from: content)
         guard let data = jsonText.data(using: .utf8) else {
@@ -235,7 +246,8 @@ public final class OpenAICompatibleClient: Sendable {
         responseFormat: ResponseFormat? = nil,
         temperature: Double = 0.2,
         maxTokens: Int? = nil,
-        stage: String = "chat"
+        stage: String = "chat",
+        thinkingMode: LLMThinkingMode = .default
     ) async throws -> String {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -250,25 +262,42 @@ public final class OpenAICompatibleClient: Sendable {
         }
         let startedAt = Date()
 
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 300
-        request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        func makeRequest(includeThinking: Bool) throws -> URLRequest {
+            var req = URLRequest(url: endpoint)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 300
+            req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let payload = ChatCompletionRequest(
-            model: model,
-            messages: messages,
-            temperature: temperature,
-            maxTokens: maxTokens,
-            responseFormat: responseFormat?.wireFormat
-        )
-        request.httpBody = try JSONEncoder().encode(payload)
+            let thinkingParams = includeThinking
+                ? Self.thinkingParameters(for: thinkingMode, baseURL: baseURL, model: model)
+                : (thinking: nil, reasoningEffort: nil, enableThinking: nil)
+            let payload = ChatCompletionRequest(
+                model: model,
+                messages: messages,
+                temperature: temperature,
+                maxTokens: maxTokens,
+                responseFormat: responseFormat?.wireFormat,
+                thinking: thinkingParams.thinking,
+                reasoningEffort: thinkingParams.reasoningEffort,
+                enableThinking: thinkingParams.enableThinking
+            )
+            req.httpBody = try JSONEncoder().encode(payload)
+            return req
+        }
+
+        let initialThinkingParams = Self.thinkingParameters(for: thinkingMode, baseURL: baseURL, model: model)
+        var useThinkingParams = initialThinkingParams.thinking != nil
+            || initialThinkingParams.reasoningEffort != nil
+            || initialThinkingParams.enableThinking != nil
+        var didFallbackFromThinking400 = false
+        var request = try makeRequest(includeThinking: useThinkingParams)
 
         do {
             let maxDecodeAttempts = maxRetries > 0 ? 2 : 1
             var content = ""
             var tokenUsage: LLMTokenUsage?
+            var finishReason: String?
 
             for decodeAttempt in 0 ..< maxDecodeAttempts {
                 if decodeAttempt > 0 {
@@ -276,7 +305,16 @@ public final class OpenAICompatibleClient: Sendable {
                     try await Task.sleep(nanoseconds: nanos)
                 }
 
-                let data = try await executeWithRetry(request: request)
+                let data: Data
+                do {
+                    data = try await executeWithRetry(request: request)
+                } catch IntegrationError.httpError(statusCode: 400, _)
+                    where useThinkingParams && !didFallbackFromThinking400 {
+                    useThinkingParams = false
+                    didFallbackFromThinking400 = true
+                    request = try makeRequest(includeThinking: false)
+                    data = try await executeWithRetry(request: request)
+                }
                 let decoded: ChatCompletionResponse
                 do {
                     decoded = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
@@ -298,6 +336,7 @@ public final class OpenAICompatibleClient: Sendable {
                 }
 
                 content = rawContent
+                finishReason = decoded.choices.first?.finishReason
                 tokenUsage = decoded.usage.map { raw in
                     let cached = raw.promptCacheHitTokens ?? raw.promptTokensDetails?.cachedTokens
                     return LLMTokenUsage(
@@ -322,7 +361,8 @@ public final class OpenAICompatibleClient: Sendable {
                 responseContent: content,
                 errorMessage: nil,
                 durationMs: elapsedMs,
-                usage: tokenUsage
+                usage: tokenUsage,
+                finishReason: finishReason
             ))
             return content
         } catch {
@@ -341,6 +381,50 @@ public final class OpenAICompatibleClient: Sendable {
             ))
             throw error
         }
+    }
+
+    static func thinkingParameters(
+        for mode: LLMThinkingMode,
+        baseURL: URL,
+        model: String
+    ) -> (thinking: WireThinkingConfig?, reasoningEffort: String?, enableThinking: Bool?) {
+        guard mode != .default else {
+            return (nil, nil, nil)
+        }
+        let host = baseURL.host?.lowercased() ?? ""
+        let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if host.contains("deepseek.com") || host.contains("volces.com") {
+            switch mode {
+            case .disabled:
+                return (WireThinkingConfig(type: "disabled"), nil, nil)
+            case .low:
+                return (WireThinkingConfig(type: "enabled"), "low", nil)
+            case .default:
+                return (nil, nil, nil)
+            }
+        }
+
+        if host.contains("dashscope") {
+            switch mode {
+            case .disabled:
+                return (nil, nil, false)
+            case .low, .default:
+                return (nil, nil, nil)
+            }
+        }
+
+        if host.contains("openai.com") {
+            let isReasoningModel = lowerModel.hasPrefix("o1")
+                || lowerModel.hasPrefix("o3")
+                || lowerModel.hasPrefix("o4")
+                || lowerModel.hasPrefix("gpt-5")
+            if isReasoningModel {
+                return (nil, "low", nil)
+            }
+        }
+
+        return (nil, nil, nil)
     }
 
     public enum ResponseFormat: Sendable {
@@ -453,6 +537,9 @@ private struct ChatCompletionRequest: Encodable {
     let temperature: Double
     let maxTokens: Int?
     let responseFormat: WireResponseFormat?
+    let thinking: WireThinkingConfig?
+    let reasoningEffort: String?
+    let enableThinking: Bool?
 
     enum CodingKeys: String, CodingKey {
         case model
@@ -460,7 +547,14 @@ private struct ChatCompletionRequest: Encodable {
         case temperature
         case maxTokens = "max_tokens"
         case responseFormat = "response_format"
+        case thinking
+        case reasoningEffort = "reasoning_effort"
+        case enableThinking = "enable_thinking"
     }
+}
+
+struct WireThinkingConfig: Encodable {
+    let type: String
 }
 
 struct WireResponseFormat: Encodable {
@@ -485,6 +579,12 @@ private struct ChatCompletionResponse: Decodable {
             let content: String?
         }
         let message: Message
+        let finishReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case message
+            case finishReason = "finish_reason"
+        }
     }
     struct Usage: Decodable {
         struct PromptTokensDetails: Decodable {

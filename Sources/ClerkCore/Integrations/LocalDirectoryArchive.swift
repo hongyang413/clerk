@@ -5,6 +5,7 @@ public final class LocalDirectoryArchive: ArchiveTarget, Sendable {
 
     public let id = LocalDirectoryArchive.channelID
     public let displayName = "本地目录"
+    public var requiresAISummary: Bool { true }
 
     public let targetDirectory: URL
     public let excludedArchiveRoot: URL?

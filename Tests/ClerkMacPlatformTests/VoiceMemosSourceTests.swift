@@ -280,4 +280,26 @@ struct VoiceMemosSourceTests {
         #expect(discoveredEvents.isEmpty)
         await source.stopWatching()
     }
+
+    @Test("scanSnapshotWithReport reports directoryExists accurately")
+    func scanSnapshotReportsDirectoryExists() async throws {
+        let missingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk_voicememos_missing_\(UUID().uuidString)", isDirectory: true)
+        let missingSource = VoiceMemosSource(recordingsDirectory: missingDir, periodicRescanInterval: 60)
+        let missingReport = try await missingSource.scanSnapshotWithReport()
+        #expect(missingReport.directoryExists == false)
+        #expect(missingReport.discovered.isEmpty)
+        #expect(missingReport.formattedDiagnosticLog().contains("Directory Exists: false"))
+        #expect(missingReport.formattedRedactedDiagnosticLog().contains("Directory Exists: false"))
+
+        let existingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clerk_voicememos_exists_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: existingDir) }
+
+        let existingSource = VoiceMemosSource(recordingsDirectory: existingDir, periodicRescanInterval: 60)
+        let existingReport = try await existingSource.scanSnapshotWithReport()
+        #expect(existingReport.directoryExists == true)
+        #expect(existingReport.formattedDiagnosticLog().contains("Directory Exists: true"))
+    }
 }

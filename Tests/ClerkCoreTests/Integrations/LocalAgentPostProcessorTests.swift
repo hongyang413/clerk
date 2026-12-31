@@ -228,6 +228,95 @@ struct LocalAgentPostProcessorTests {
         #expect(artifact.correctionNotes?.contains("S0 与 S2") == true)
     }
 
+    @Test("process sanitizes leaked speaker IDs in summary and meta-inference notes in roleDescription while keeping raw IDs in profiles and transcript")
+    func processSanitizesSummaryAndRoleDescription() async throws {
+        let agentResponse = """
+        {
+          "status": "SUCCESS",
+          "structured_output": {
+            "globalReplacements": [],
+            "speakerMappings": [
+              {"speakerId": "S0", "canonicalGroup": "G1", "inferredName": "老林", "roleDescription": "核心项目负责人（S3在第68段直接称呼“老林”，对照参考词表确认）。把控全切边界。"},
+              {"speakerId": "S1", "canonicalGroup": "G2", "inferredName": "研发代表A", "roleDescription": "参与评审（负责核心后端模块）。"},
+              {"speakerId": "S2", "canonicalGroup": "G1", "inferredName": "老林", "roleDescription": "同一人（声纹漂移误拆）"}
+            ],
+            "mergeNotes": "S0 与 S2 声纹合并为老林。",
+            "title": "迁移评审",
+            "category": "meeting",
+            "summary": "1. S0/S2要求先梳理方案。\\n2. S1反馈接口风险，AWS S3 存储桶保持不变。",
+            "keyTopics": ["迁移"],
+            "decisions": ["老林（S0）拍板延后上线"],
+            "actionItems": [
+              {"description": "S1整理接口清单", "owner": "研发代表A（S1等）", "due": "周五"}
+            ],
+            "discussionMarkdown": "### 1. 方案讨论 [00:00 - 00:30]\\n- S0强调边界，S1提出需要调整。"
+          }
+        }
+        """
+
+        let runner = MockLocalAgentCommandRunner { _ in
+            LocalAgentCommandResult(
+                exitCode: 0,
+                stdout: Data(agentResponse.utf8),
+                stderr: Data(),
+                durationMs: 900
+            )
+        }
+        let processor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(),
+            commandRunner: runner,
+            resolvedExecutableOverride: "/mock/bin/agy"
+        )
+        let transcript = AlignedTranscript(
+            audio: "test.wav",
+            duration: 30,
+            language: "zh",
+            segments: [
+                SpeakerSegment(start: 0, end: 5, speaker: "SPEAKER_00", text: "先梳理方案。"),
+                SpeakerSegment(start: 6, end: 12, speaker: "SPEAKER_02", text: "AWS S3 不动。"),
+                SpeakerSegment(start: 14, end: 20, speaker: "SPEAKER_01", text: "我来整理清单。"),
+            ]
+        )
+        let context = RecordingContext(
+            recordingID: "rec-sanitize-1",
+            sourceTitle: "评审录音",
+            recordedAt: Date(timeIntervalSince1970: 1_735_000_000),
+            duration: 30,
+            sourceID: "src-1"
+        )
+
+        let artifact = try await processor.process(transcript: transcript, context: context)
+
+        // Summary body & owner sanitized
+        #expect(!artifact.summary.contains("S0"))
+        #expect(!artifact.summary.contains("S1"))
+        #expect(!artifact.summary.contains("S2"))
+        #expect(artifact.summary.contains("老林要求先梳理方案"))
+        #expect(artifact.summary.contains("研发代表A反馈接口风险"))
+        #expect(artifact.summary.contains("AWS S3 存储桶"))
+        #expect(artifact.decisions == ["老林拍板延后上线"])
+        #expect(artifact.actionItems[0].description == "研发代表A整理接口清单")
+        #expect(artifact.actionItems[0].owner == "研发代表A")
+        #expect(artifact.summaryDiscussionMarkdown?.contains("老林强调边界") == true)
+        #expect(artifact.summaryDiscussionMarkdown?.contains("研发代表A提出需要调整") == true)
+        #expect(artifact.summaryDiscussionMarkdown?.contains("S0") == false)
+        #expect(artifact.summaryDiscussionMarkdown?.contains("S1") == false)
+
+        // roleDescription stripped of meta-inference, normal business note preserved
+        let s0Profile = artifact.speakerProfiles.first { $0.id == "S0" }
+        let s1Profile = artifact.speakerProfiles.first { $0.id == "S1" }
+        #expect(s0Profile?.roleDescription.contains("第68段") == false)
+        #expect(s0Profile?.roleDescription.contains("参考词表") == false)
+        #expect(s0Profile?.roleDescription.contains("核心项目负责人") == true)
+        #expect(s1Profile?.roleDescription.contains("（负责核心后端模块）") == true)
+
+        // Raw IDs preserved in speakerProfiles & cleanedTranscript
+        #expect(artifact.speakerProfiles.map(\.id) == ["S0", "S1", "S2"])
+        #expect(artifact.cleanedTranscript[0].speaker == "老林（S0/S2）")
+        #expect(artifact.cleanedTranscript[1].speaker == "研发代表A（S1）")
+        #expect(artifact.correctionNotes?.contains("S0 与 S2") == true)
+    }
+
     @Test("classifyFailure maps auth, quota, and generic errors cleanly")
     func failureClassification() {
         let authErr = LocalAgentPostProcessor.classifyFailure(
@@ -625,7 +714,7 @@ struct LocalAgentPostProcessorTests {
         let noteContent = """
         # 测试会议
         ## 一、基本信息
-        - 角色：汤总
+        - 角色：周总
         ## 二、核心结论
         - 决策完成
         ## 三、主题讨论精要
@@ -639,10 +728,85 @@ struct LocalAgentPostProcessorTests {
         let created = LocalAgentPostProcessor.writeReadOnlyArchiveSnapshot(from: root, to: dest)
         #expect(created == true)
         let text = try String(contentsOf: dest, encoding: .utf8)
-        #expect(text.contains("汤总"))
+        #expect(text.contains("周总"))
         #expect(text.contains("决策完成"))
         #expect(!text.contains("SHOULD_BE_EXCLUDED_DISCUSSION"))
         #expect(!text.contains("SHOULD_BE_EXCLUDED_TRANSCRIPT"))
         #expect(!text.contains("SHOULD_BE_EXCLUDED_DEBUG"))
+    }
+
+    @Test("LocalAgent schema includes evidence before inferredName and isolates evidence from roleDescription")
+    func localAgentEvidenceFieldIsolation() async throws {
+        final class CaptureBox: @unchecked Sendable {
+            var schemaJSON = ""
+            var prompt = ""
+        }
+        let capture = CaptureBox()
+        let runner = MockLocalAgentCommandRunner { req in
+            if let idx = req.arguments.firstIndex(of: "-p"), idx + 1 < req.arguments.count {
+                capture.prompt = req.arguments[idx + 1]
+            }
+            if let idx = req.arguments.firstIndex(of: "--json-schema"), idx + 1 < req.arguments.count {
+                capture.schemaJSON = (try? String(contentsOfFile: req.arguments[idx + 1], encoding: .utf8)) ?? ""
+            }
+            let payload: [String: Any] = [
+                "status": "SUCCESS",
+                "structured_output": [
+                    "globalReplacements": [],
+                    "speakerMappings": [
+                        [
+                            "speakerId": "S0",
+                            "canonicalGroup": "G1",
+                            "evidence": "第0段被称呼老林，对照参考词表确认林敏。",
+                            "inferredName": "林敏（老林）",
+                            "roleDescription": "核心项目负责人（S0在第0段被称呼“老林”，对照参考词表确认）。"
+                        ]
+                    ],
+                    "mergeNotes": "S0确认为林敏。",
+                    "title": "证据隔离测试",
+                    "category": "oneOnOne",
+                    "summary": "1. 林敏（老林）（S0）确认节奏。",
+                    "keyTopics": ["测试"],
+                    "decisions": ["由S0推进"],
+                    "actionItems": [
+                        ["description": "S0更新方案", "owner": "林敏（老林）（S0）", "due": ""]
+                    ],
+                    "discussionMarkdown": "### 1. 讨论 `[00:00 - 00:10]`\n- S0 确认方案。"
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return LocalAgentCommandResult(exitCode: 0, stdout: data, stderr: Data(), durationMs: 120)
+        }
+
+        let processor = LocalAgentPostProcessor(
+            config: LocalAgentConfig(provider: .antigravity),
+            domainGlossary: ["林敏/老林（核心项目负责人）"],
+            commandRunner: runner,
+            resolvedExecutableOverride: "/mock/bin/agy"
+        )
+        let transcript = AlignedTranscript(
+            audio: "a.wav",
+            duration: 10,
+            language: "zh",
+            segments: [SpeakerSegment(start: 0, end: 10, speaker: "SPEAKER_00", text: "老林确认。")]
+        )
+        let context = RecordingContext(
+            recordingID: "rec-ev-1",
+            sourceTitle: "测试",
+            recordedAt: Date(timeIntervalSince1970: 1_765_880_000),
+            duration: 10,
+            sourceID: "src-ev"
+        )
+        let artifact = try await processor.process(transcript: transcript, context: context)
+        let evRange = capture.schemaJSON.range(of: "\"evidence\"")
+        let nameRange = capture.schemaJSON.range(of: "\"inferredName\"")
+        #expect(evRange != nil && nameRange != nil && evRange!.lowerBound < nameRange!.lowerBound)
+        #expect(capture.prompt.contains("林敏/老林"))
+        #expect(capture.prompt.contains("宁缺毋滥"))
+        #expect(artifact.speakerProfiles.first?.inferredName == "林敏（老林）")
+        #expect(artifact.speakerProfiles.first?.roleDescription.contains("参考词表") == false)
+        #expect(!artifact.summary.contains("S0"))
+        #expect(artifact.actionItems.first?.owner == "林敏（老林）")
+        #expect(artifact.decisions.first?.contains("S0") == false)
     }
 }
